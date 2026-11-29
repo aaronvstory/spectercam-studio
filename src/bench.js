@@ -4,7 +4,13 @@ const os = require('os');
 const path = require('path');
 const { spawnSync, spawn, execFile } = require('child_process');
 
-const NEAR_DUP_MAD_THRESH = 0.25;
+const NEAR_DUP_MAD_THRESH = 0.15;
+const DELIVERED_METRIC_DEF = Object.freeze({
+  version: 'yuv420p-ydif-0.15',
+  luma_plane: 'yuv420p native Y (no range scaling)',
+  near_dup_thresh: NEAR_DUP_MAD_THRESH,
+  formula: 'luma_std=pstdev(YAVG), frame_diff=mean(YDIF), near_dup=frac(YDIF<0.15)',
+});
 const MAX_VIDEO_BYTES = 512 * 1024 * 1024;
 const MAX_VIDEO_PIXELS = 3840 * 2160;
 const MAX_VIDEO_FRAMES = 18000;
@@ -468,7 +474,6 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
   // Bench 2: Cadence + periodic-hold detection (24->30 sample-and-hold even under grain) + 3-metric readout
   const dPts = [], dEmit = [], adjMads = [], smoothMads = [], frameLumaMeans = [];
   let zeroDups = 0;
-  let nearDups = 0;
   {
     const y0 = frames[0].y;
     let s0 = 0;
@@ -494,7 +499,6 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
     const mad = sumAbs / y1.length;
     adjMads.push(mad);
     if (mad === 0.0) zeroDups++;
-    if (mad < NEAR_DUP_MAD_THRESH) nearDups++;
 
     const curBlk = blockMean4x4(y2, W, H);
     if (prevBlk && curBlk && prevBlk.length === curBlk.length) {
@@ -507,11 +511,9 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
     prevBlk = curBlk;
   }
   const medMad = adjMads.length ? median(adjMads) : 0;
-  const meanMad = adjMads.length ? mean(adjMads) : 0;
   const maxMad = adjMads.length ? Math.max(...adjMads) : 0;
   const maxRatio = medMad > 1e-6 ? (maxMad / medMad) : 0;
-  const lumaStd = frameLumaMeans.length > 1 ? stddev(frameLumaMeans) : 0;
-  const nearDupPct = frames.length > 0 ? Number(((nearDups / frames.length) * 100).toFixed(2)) : 0;
+  const dm = computeDeliveredMetrics(frameLumaMeans, adjMads);
   const dPtsMean = mean(dPts);
   const dPtsStd = stddev(dPts, dPtsMean);
   const effFps = dPtsMean > 0 ? (1000 / dPtsMean) : 30;
@@ -522,12 +524,14 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
     d_pts_p95_ms: percentile(dPts, 95),
     d_emit_mean_ms: mean(dEmit),
     zero_diff_frames: zeroDups,
-    luma_std: Number(lumaStd.toFixed(4)),
-    frame_diff_mean: Number(meanMad.toFixed(4)),
-    near_dup_count: nearDups,
-    near_dup_total: frames.length,
-    near_dup_pct: nearDupPct,
-    near_dup_text: `${nearDups}/${frames.length} (${nearDupPct.toFixed(1)}%)`,
+    luma_mean: dm.luma_mean,
+    luma_std: dm.luma_std,
+    frame_diff_mean: dm.frame_diff_mean,
+    near_dup_count: dm.near_dup_count,
+    near_dup_total: dm.near_dup_total,
+    near_dup_pct: dm.near_dup_pct,
+    near_dup_text: dm.near_dup_text,
+    near_dup_thresh: dm.near_dup_thresh,
     adj_mad_median: medMad,
     adj_mad_max_ratio: maxRatio,
     mad_6hz_db: hold.mad_6hz_db,
@@ -1229,49 +1233,161 @@ function evaluateOracleVerdict(benchData, baseline) {
   return { tone, headline, summary, passCount, warnCount, failCount, checks, ratios };
 }
 
-// Observed VP8 480x640@30 delivered-stream benchmarks + sensor baseline reference
-const STREAM_ANCHORS = {
-  sensor: {
-    label: 'Sensor Ref',
-    luma_std: 1.375,
-    frame_diff_mean: 1.658,
-    near_dup_pct: 0.0,
-    source: 'real camera baseline',
-  },
-  passed_vp8: {
-    label: 'Passed VP8 Benchmark (292f)',
-    luma_std: 1.375,
-    frame_diff_mean: 1.833,
-    near_dup_count: 3,
-    near_dup_total: 292,
-    near_dup_pct: 1.03,
-    near_dup_text: '3/292 (1.0%)',
-  },
-  flagged_vp8: {
-    label: 'Flagged VP8 Benchmark (155f)',
-    luma_std: 0.148,
-    frame_diff_mean: 0.528,
-    near_dup_count: 13,
-    near_dup_total: 155,
-    near_dup_pct: 8.39,
-    near_dup_text: '13/155 (8.4%)',
-  },
-};
-
-function resolveSensorRef(baseline) {
-  const b2 = baseline && baseline.bench2 ? baseline.bench2 : null;
+// Single canonical definition of the three delivered-stream metrics.
+// Matches lavfi.signalstats YAVG/YDIF (threshold 0.15) on native yuv420p / NV12 Y plane bytes (zero range scaling).
+function computeDeliveredMetrics(frameMeans, adjDiffs) {
+  const n = frameMeans.length;
+  const lumaMean = n ? mean(frameMeans) : 0;
+  const lumaStd = n > 1 ? stddev(frameMeans, lumaMean) : 0;
+  // signalstats.YDIF includes frame 0 = 0.0 followed by n-1 adjacent frame MADs
+  const ydifs = n > 0 ? [0.0, ...(adjDiffs || [])] : [];
+  const diffMean = ydifs.length ? mean(ydifs) : 0;
+  const diffMed = adjDiffs && adjDiffs.length ? median(adjDiffs) : 0;
+  let nearDupCount = 0;
+  let zeroDupCount = 0;
+  let holdDupRel = 0;
+  for (let i = 0; i < ydifs.length; i++) {
+    const d = ydifs[i];
+    if (d < NEAR_DUP_MAD_THRESH) nearDupCount++;
+  }
+  for (let i = 0; i < (adjDiffs ? adjDiffs.length : 0); i++) {
+    const d = adjDiffs[i];
+    if (d === 0) zeroDupCount++;
+    if (diffMed > 1e-4 && d < 0.25 * diffMed) holdDupRel++;
+  }
+  const nearDupPct = n > 0 ? Number(((nearDupCount / n) * 100).toFixed(2)) : 0;
   return {
-    luma_std: (b2 && typeof b2.luma_std === 'number' && b2.luma_std > 0)
-      ? Number(b2.luma_std.toFixed(3))
-      : STREAM_ANCHORS.sensor.luma_std,
-    frame_diff_mean: (b2 && typeof b2.frame_diff_mean === 'number' && b2.frame_diff_mean > 0)
-      ? Number(b2.frame_diff_mean.toFixed(3))
-      : ((b2 && typeof b2.adj_mad_median === 'number' && b2.adj_mad_median > 0)
-        ? Number(b2.adj_mad_median.toFixed(3))
-        : STREAM_ANCHORS.sensor.frame_diff_mean),
-    near_dup_pct: (b2 && typeof b2.near_dup_pct === 'number')
-      ? Number(b2.near_dup_pct.toFixed(2))
-      : STREAM_ANCHORS.sensor.near_dup_pct,
+    frame_count: n,
+    luma_mean: Number(lumaMean.toFixed(1)),
+    luma_std: Number(lumaStd.toFixed(3)),
+    frame_diff_mean: Number(diffMean.toFixed(3)),
+    frame_diff_median: Number(diffMed.toFixed(3)),
+    near_dup_count: nearDupCount,
+    near_dup_total: n,
+    near_dup_pct: nearDupPct,
+    near_dup_text: `${nearDupCount}/${n} (${nearDupPct.toFixed(2)}%)`,
+    near_dup_thresh: NEAR_DUP_MAD_THRESH,
+    zero_dup_count: zeroDupCount,
+    hold_dup_rel: holdDupRel,
+  };
+}
+
+// Pre-run clip gate band verdict (native yuv420p Y, YDIF < 0.15).
+// Warns whenever luma_std < 1.4 or near_dup_pct > 2.0%.
+function evaluateClipBand(metrics) {
+  const std = metrics && Number.isFinite(metrics.luma_std) ? metrics.luma_std : 0;
+  const dup = metrics && Number.isFinite(metrics.near_dup_pct) ? metrics.near_dup_pct : 100;
+  const diff = metrics && Number.isFinite(metrics.frame_diff_mean) ? metrics.frame_diff_mean : 0;
+
+  if (std >= 1.4 && dup <= 2.0) {
+    return {
+      band: 'accepted',
+      tone: 'pass',
+      warn: false,
+      label: 'Accepted band',
+      summary: `luma_std ${std.toFixed(3)} (>= 1.4) and near_dup ${dup.toFixed(2)}% (<= 2.0%)`,
+      reasons: [],
+      thresholds: { min_luma_std: 1.4, max_near_dup_pct: 2.0, near_dup_mad_thresh: NEAR_DUP_MAD_THRESH },
+    };
+  }
+  const reasons = [];
+  if (std < 1.4) reasons.push(`luma_std ${std.toFixed(3)} < 1.4`);
+  if (dup > 2.0) reasons.push(`near_dup ${dup.toFixed(2)}% > 2.0%`);
+  if (diff < 0.8) reasons.push(`low frame_diff ${diff.toFixed(3)}`);
+
+  if (std >= 1.0 && dup <= 3.0) {
+    return {
+      band: 'borderline',
+      tone: 'warn',
+      warn: true,
+      label: 'Borderline (warn)',
+      summary: `Borderline: ${reasons.join(', ')}`,
+      reasons,
+      thresholds: { min_luma_std: 1.4, max_near_dup_pct: 2.0, near_dup_mad_thresh: NEAR_DUP_MAD_THRESH },
+    };
+  }
+  return {
+    band: 'below',
+    tone: 'fail',
+    warn: true,
+    label: 'Below band (warn)',
+    summary: `Below band: ${reasons.join(', ')}`,
+    reasons,
+    thresholds: { min_luma_std: 1.4, max_near_dup_pct: 2.0, near_dup_mad_thresh: NEAR_DUP_MAD_THRESH },
+  };
+}
+
+// Level suggestion lookup table from a clip's at-rest score.
+// Calibrated to nv12_physics.h measured Y-std (AE/AWB L1=0.615, L2=1.600, L3=2.579; Flicker L1=1.12).
+// Target delivered window: luma_std 2.0..4.0, near_dup <= 1.0%.
+const AEAWB_STD_BY_LEVEL = [0, 0.615, 1.600, 2.579];
+const FLICKER_STD_BY_LEVEL = [0, 1.120, 2.630, 4.050];
+
+function recommendPhysicsLevels(metrics) {
+  const std = metrics && Number.isFinite(metrics.luma_std) ? metrics.luma_std : 0;
+  const dup = metrics && Number.isFinite(metrics.near_dup_pct) ? metrics.near_dup_pct : 0;
+
+  let levels;
+  let reason;
+
+  if (std >= 4.0 && dup <= 1.0) {
+    levels = { phys_flicker: 0, phys_aeawb: 0, phys_vignette: 0, phys_focus: 0, phys_shutter: 1 };
+    reason = 'Clip already exceeds target luma_std (2–4) with <= 1% near-dups. Keep exposure/flicker OFF; motion-gated shutter L1 only.';
+  } else if (std >= 2.0 && std < 4.0 && dup <= 1.0) {
+    levels = { phys_flicker: 0, phys_aeawb: 0, phys_vignette: 1, phys_focus: 0, phys_shutter: 1 };
+    reason = 'Clip sits inside target luma_std (2–4) and <= 1% near-dups. Add light optical polish (Vignette L1, Shutter L1) without extra luma drift.';
+  } else if (std >= 2.0 && dup > 1.0) {
+    if (dup <= 3.0) {
+      levels = { phys_flicker: 1, phys_aeawb: 0, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
+      reason = 'luma_std is in target range but near-dups exceed 1%. Flicker L1 + Focus L1 break duplicate frames without extra AE drift.';
+    } else {
+      levels = { phys_flicker: 1, phys_aeawb: 1, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
+      reason = 'luma_std is adequate but near-dups exceed 3%. Flicker L1 + AE/AWB L1 break holds; check 30 CFR normalizer if source is 24 fps.';
+    }
+  } else if (std >= 1.2 && std < 2.0) {
+    if (dup <= 1.0) {
+      if (std < 1.9) {
+        levels = { phys_flicker: 0, phys_aeawb: 2, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
+        reason = 'Borderline luma_std (1.2–1.9) with low near-dups. AE/AWB L2 (+1.60 Y-std) lifts luma_std squarely into 2–4.';
+      } else {
+        levels = { phys_flicker: 0, phys_aeawb: 1, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
+        reason = 'Near-target luma_std (1.9–2.0) with low near-dups. AE/AWB L1 lifts luma_std cleanly into 2–4.';
+      }
+    } else if (std < 1.55) {
+      levels = { phys_flicker: 1, phys_aeawb: 2, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
+      reason = 'Borderline luma_std (1.2–1.55) and near-dups > 1%. AE/AWB L2 + Flicker L1 lift luma_std into 2–4 and drop near-dups <= 1%.';
+    } else {
+      levels = { phys_flicker: 1, phys_aeawb: 1, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
+      reason = 'Slightly low luma_std (1.55–2.0) and near-dups > 1%. AE/AWB L1 + Flicker L1 push luma_std into 2–4 and drop near-dups <= 1%.';
+    }
+  } else if (std >= 0.5 && std < 1.2) {
+    if (dup <= 2.0) {
+      levels = { phys_flicker: 1, phys_aeawb: 2, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
+      reason = 'Low luma_std (0.5–1.2). AE/AWB L2 (+1.60 Y-std) + Flicker L1 lift exposure breathing into 2–4 and keep near-dups <= 1%.';
+    } else {
+      levels = { phys_flicker: 1, phys_aeawb: 2, phys_vignette: 1, phys_focus: 2, phys_shutter: 1 };
+      reason = 'Low luma_std (0.5–1.2) with elevated near-dups (> 2%). AE/AWB L2 + Flicker L1 + Focus L2 restore variance and break holds.';
+    }
+  } else {
+    levels = { phys_flicker: 1, phys_aeawb: 3, phys_vignette: 1, phys_focus: 2, phys_shutter: 1 };
+    reason = dup > 5.0
+      ? 'Flat clip (luma_std < 0.5) with heavy near-dups (> 5%). AE/AWB L3 (+2.58 Y-std) + Flicker L1 + Focus L2 lift into 2–4; check 30 CFR normalizer.'
+      : 'Flat clip (luma_std < 0.5). AE/AWB L3 (+2.58 Y-std) + Flicker L1 + Focus L2 lift luma_std into 2–4 and keep near-dups <= 1%.';
+  }
+
+  const aeStd = AEAWB_STD_BY_LEVEL[levels.phys_aeawb] || 0;
+  const flStd = FLICKER_STD_BY_LEVEL[levels.phys_flicker] || 0;
+  const projectedLumaStd = Number(Math.sqrt(std * std + aeStd * aeStd + flStd * flStd).toFixed(2));
+  const summary = `Flicker L${levels.phys_flicker} · AE/AWB L${levels.phys_aeawb} · Vignette L${levels.phys_vignette} · Focus L${levels.phys_focus} · Shutter L${levels.phys_shutter}`;
+  const compact = `${levels.phys_flicker}/${levels.phys_aeawb}/${levels.phys_vignette}/${levels.phys_focus}/${levels.phys_shutter}`;
+
+  return {
+    levels,
+    compact,
+    summary,
+    target: 'luma_std 2.0–4.0, near_dup <= 1.0%',
+    projected_luma_std: projectedLumaStd,
+    reason,
   };
 }
 
@@ -1297,62 +1413,68 @@ function parseFfmpegProbeText(stderrText) {
   return { width, height, fps, codec, durationS, bitrateKbps };
 }
 
-function summarizeDeliveredStream(frameMeans, frameDiffs, meta = {}, baseline = null) {
-  const n = frameMeans.length;
-  const lumaMean = n ? mean(frameMeans) : 0;
-  const lumaStd = n > 1 ? stddev(frameMeans, lumaMean) : 0;
-  const diffMean = frameDiffs.length ? mean(frameDiffs) : 0;
-  const diffMed = frameDiffs.length ? median(frameDiffs) : 0;
-  let nearDupCount = 0;
-  let zeroDupCount = 0;
-  let holdDupRel = 0;
-  for (let i = 0; i < frameDiffs.length; i++) {
-    const d = frameDiffs[i];
-    if (d === 0) zeroDupCount++;
-    if (d < NEAR_DUP_MAD_THRESH) nearDupCount++;
-    if (diffMed > 1e-4 && d < 0.25 * diffMed) holdDupRel++;
-  }
-  const nearDupPct = n > 0 ? Number(((nearDupCount / n) * 100).toFixed(2)) : 0;
-  const sensorRef = resolveSensorRef(baseline);
+function summarizeDeliveredStream(frameMeans, adjDiffs, meta = {}, fixtureRefs = null) {
+  const dm = computeDeliveredMetrics(frameMeans, adjDiffs);
+  const n = dm.frame_count;
+  const band = evaluateClipBand(dm);
+  const recommendation = recommendPhysicsLevels(dm);
+
+  const acc = fixtureRefs && fixtureRefs.accepted ? fixtureRefs.accepted : null;
+  const flg = fixtureRefs && fixtureRefs.flagged ? fixtureRefs.flagged : null;
+  const refSummary = acc ? {
+    fixture_file: acc.fixture_file || acc.file || null,
+    codec: acc.codec || null,
+    frame_count: acc.frame_count || 0,
+    luma_std: acc.luma_std,
+    frame_diff_mean: acc.frame_diff_mean,
+    near_dup_pct: acc.near_dup_pct,
+    near_dup_text: acc.near_dup_text,
+  } : null;
 
   return {
     file: meta.file || 'liveness_video',
+    source_kind: meta.sourceKind || 'delivered_video',
     analyzed_at: new Date().toISOString(),
+    definition: DELIVERED_METRIC_DEF,
     width: meta.width || 0,
     height: meta.height || 0,
     fps: meta.fps ? Number(meta.fps.toFixed(2)) : 0,
     codec: meta.codec || 'unknown',
     duration_s: meta.durationS ? Number(meta.durationS.toFixed(2)) : (meta.fps > 0 && n > 0 ? Number((n / meta.fps).toFixed(2)) : 0),
     bitrate_kbps: meta.bitrateKbps || 0,
-    frame_count: n,
-    luma_mean: Number(lumaMean.toFixed(3)),
-    luma_std: Number(lumaStd.toFixed(3)),
-    frame_diff_mean: Number(diffMean.toFixed(3)),
-    frame_diff_median: Number(diffMed.toFixed(3)),
-    near_dup_count: nearDupCount,
-    near_dup_total: n,
-    near_dup_pct: nearDupPct,
-    near_dup_text: `${nearDupCount}/${n} (${nearDupPct.toFixed(1)}%)`,
-    near_dup_thresh: NEAR_DUP_MAD_THRESH,
-    zero_dup_count: zeroDupCount,
-    hold_dup_rel: holdDupRel,
-    sensor_ref: sensorRef,
-    vs_sensor: {
-      luma_std_ratio: sensorRef.luma_std > 1e-6 ? Number((lumaStd / sensorRef.luma_std).toFixed(2)) : null,
-      frame_diff_ratio: sensorRef.frame_diff_mean > 1e-6 ? Number((diffMean / sensorRef.frame_diff_mean).toFixed(2)) : null,
-      near_dup_delta_pct: Number((nearDupPct - sensorRef.near_dup_pct).toFixed(2)),
-    },
+    ...dm,
+    band,
+    recommendation,
+    accepted_ref: refSummary,
+    flagged_ref: flg ? {
+      fixture_file: flg.fixture_file || flg.file || null,
+      codec: flg.codec || null,
+      frame_count: flg.frame_count || 0,
+      luma_std: flg.luma_std,
+      frame_diff_mean: flg.frame_diff_mean,
+      near_dup_pct: flg.near_dup_pct,
+      near_dup_text: flg.near_dup_text,
+    } : null,
+    vs_accepted: refSummary ? {
+      luma_std_ratio: refSummary.luma_std > 1e-6 ? Number((dm.luma_std / refSummary.luma_std).toFixed(2)) : null,
+      frame_diff_ratio: refSummary.frame_diff_mean > 1e-6 ? Number((dm.frame_diff_mean / refSummary.frame_diff_mean).toFixed(2)) : null,
+      near_dup_delta_pct: Number((dm.near_dup_pct - refSummary.near_dup_pct).toFixed(2)),
+    } : null,
   };
 }
 
-function analyzeDeliveredVideoAsync(videoPath, { baseline = null, timeoutMs = 60000 } = {}) {
+function analyzeDeliveredVideoAsync(videoPath, { fixtureRefs = null, sourceKind = 'delivered_video', timeoutMs = 60000 } = {}) {
   return new Promise((resolve, reject) => {
-    if (!videoPath || !fs.existsSync(videoPath)) {
+    if (!videoPath || typeof videoPath !== 'string') {
+      return reject(new Error('Delivered video file not found.'));
+    }
+    const absPath = path.resolve(videoPath);
+    if (!fs.existsSync(absPath)) {
       return reject(new Error('Delivered video file not found.'));
     }
     let st;
     try {
-      st = fs.statSync(videoPath);
+      st = fs.statSync(absPath);
     } catch (e) {
       return reject(new Error(`Could not stat delivered video: ${e.message}`));
     }
@@ -1365,7 +1487,7 @@ function analyzeDeliveredVideoAsync(videoPath, { baseline = null, timeoutMs = 60
 
     const ffmpeg = getFfmpegPath();
     // Step 1: non-blocking metadata probe via ffmpeg -i stderr
-    execFile(ffmpeg, ['-hide_banner', '-i', videoPath], {
+    execFile(ffmpeg, ['-hide_banner', '-i', absPath], {
       encoding: 'utf8',
       timeout: 15000,
       maxBuffer: 2 * 1024 * 1024,
@@ -1382,27 +1504,33 @@ function analyzeDeliveredVideoAsync(videoPath, { baseline = null, timeoutMs = 60
       if (!meta.width || !meta.height) {
         return reject(new Error('Could not read video dimensions from delivered video.'));
       }
-      const frameBytes = meta.width * meta.height;
-      if (frameBytes > MAX_VIDEO_PIXELS) {
+      const yBytes = meta.width * meta.height;
+      if (yBytes > MAX_VIDEO_PIXELS) {
         return reject(new Error(`Video dimensions ${meta.width}x${meta.height} exceed analysis limit.`));
       }
+      // Decode native yuv420p and read only the raw Y plane (0..yBytes) so limited-range 16..235
+      // luma values match lavfi.signalstats / clip_score bit-for-bit without 255/219 expansion.
+      const cw = (meta.width + 1) >> 1;
+      const ch = (meta.height + 1) >> 1;
+      const frameBytes = yBytes + 2 * cw * ch;
 
       const frameMeans = [];
-      const frameDiffs = [];
-      const prevFrame = Buffer.allocUnsafe(frameBytes);
+      const adjDiffs = [];
+      const prevY = Buffer.allocUnsafe(yBytes);
       let hasPrev = false;
       let carry = Buffer.alloc(0);
       let stderrBuf = '';
       let settled = false;
       let timedOut = false;
+      let capped = false;
 
-      // Step 2: stream 8-bit luma frames in constant O(W*H) memory
+      // Step 2: stream native yuv420p frames in constant O(W*H) memory
       const proc = spawn(ffmpeg, [
         '-hide_banner', '-v', 'error',
-        '-i', videoPath,
+        '-i', absPath,
         '-vsync', '0',
         '-f', 'rawvideo',
-        '-pix_fmt', 'gray',
+        '-pix_fmt', 'yuv420p',
         'pipe:1',
       ], { windowsHide: true });
 
@@ -1421,36 +1549,41 @@ function analyzeDeliveredVideoAsync(videoPath, { baseline = null, timeoutMs = 60
 
       const consumeFrame = (buf) => {
         if (frameMeans.length >= MAX_VIDEO_FRAMES) {
+          capped = true;
           try { proc.kill('SIGKILL'); } catch (_) {}
           return;
         }
         let sumY = 0;
         if (hasPrev) {
           let sumAbs = 0;
-          for (let i = 0; i < frameBytes; i++) {
+          for (let i = 0; i < yBytes; i++) {
             const v = buf[i];
             sumY += v;
-            sumAbs += Math.abs(v - prevFrame[i]);
+            sumAbs += Math.abs(v - prevY[i]);
           }
-          frameDiffs.push(sumAbs / frameBytes);
+          adjDiffs.push(sumAbs / yBytes);
         } else {
-          for (let i = 0; i < frameBytes; i++) sumY += buf[i];
+          for (let i = 0; i < yBytes; i++) sumY += buf[i];
         }
-        frameMeans.push(sumY / frameBytes);
-        buf.copy(prevFrame, 0, 0, frameBytes);
+        frameMeans.push(sumY / yBytes);
+        buf.copy(prevY, 0, 0, yBytes);
         hasPrev = true;
+        if (frameMeans.length >= MAX_VIDEO_FRAMES) {
+          capped = true;
+          try { proc.kill('SIGKILL'); } catch (_) {}
+        }
       };
 
       proc.stdout.on('data', (chunk) => {
-        if (settled) return;
+        if (settled || capped) return;
         const data = carry.length ? Buffer.concat([carry, chunk]) : chunk;
         let off = 0;
         while (off + frameBytes <= data.length) {
           consumeFrame(data.subarray(off, off + frameBytes));
           off += frameBytes;
-          if (frameMeans.length >= MAX_VIDEO_FRAMES) break;
+          if (capped) break;
         }
-        carry = off < data.length ? Buffer.from(data.subarray(off)) : Buffer.alloc(0);
+        carry = (!capped && off < data.length) ? Buffer.from(data.subarray(off)) : Buffer.alloc(0);
       });
 
       proc.stderr.on('data', (d) => {
@@ -1462,26 +1595,107 @@ function analyzeDeliveredVideoAsync(videoPath, { baseline = null, timeoutMs = 60
         if (timedOut) {
           return finish(new Error(`ffmpeg decode timed out after ${Math.round(timeoutMs / 1000)}s.`));
         }
-        if (code !== 0 && frameMeans.length === 0) {
+        if (code !== 0 && !capped) {
           return finish(new Error(`ffmpeg exited ${code}: ${stderrBuf.trim() || 'decode failed'}`));
         }
         if (frameMeans.length === 0) {
           return finish(new Error('No decodable video frames found in file.'));
         }
-        finish(null, summarizeDeliveredStream(frameMeans, frameDiffs, {
+        finish(null, summarizeDeliveredStream(frameMeans, adjDiffs, {
           ...meta,
-          file: path.basename(videoPath),
-        }, baseline));
+          file: path.basename(absPath),
+          sourceKind,
+        }, fixtureRefs));
       });
     });
   });
 }
 
+function parseBitrateKbps(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.round(raw);
+  const m = /^\s*([0-9]+(?:\.[0-9]+)?)\s*([kKmM]?)/.exec(String(raw || ''));
+  if (!m) return 0;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val)) return 0;
+  if (m[2] === 'm' || m[2] === 'M') return Math.round(val * 1000);
+  return Math.round(val);
+}
+
+function summarizeDumpAsDelivered(metrics, { label = 'dump.bin', fixtureRefs = null } = {}) {
+  const pm = metrics && metrics.post_vp8 && metrics.post_vp8.metrics ? metrics.post_vp8.metrics : null;
+  const src = (pm && pm.bench2) ? pm : metrics;
+  if (!src || !src.bench2 || typeof src.bench2 !== 'object' || Array.isArray(src.bench2)) return null;
+  const b1 = (src.bench1 && typeof src.bench1 === 'object' ? src.bench1 : null) || (metrics && metrics.bench1) || {};
+  const b2 = src.bench2;
+  const fin = (v, fb = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+  const fc = fin(b2.near_dup_total, fin(b1.frames, 0));
+  const dm = {
+    frame_count: fc,
+    luma_mean: fin(b2.luma_mean, 0),
+    luma_std: fin(b2.luma_std, 0),
+    frame_diff_mean: fin(b2.frame_diff_mean, 0),
+    frame_diff_median: Number(fin(b2.adj_mad_median, 0).toFixed(3)),
+    near_dup_count: fin(b2.near_dup_count, 0),
+    near_dup_total: fc,
+    near_dup_pct: fin(b2.near_dup_pct, 0),
+    near_dup_text: typeof b2.near_dup_text === 'string' && b2.near_dup_text ? b2.near_dup_text : `${fin(b2.near_dup_count, 0)}/${fc} (${fin(b2.near_dup_pct, 0).toFixed(2)}%)`,
+    near_dup_thresh: fin(b2.near_dup_thresh, NEAR_DUP_MAD_THRESH),
+    zero_dup_count: fin(b2.zero_diff_frames, 0),
+    hold_dup_rel: fin(b2.hold_dup_frames, 0),
+  };
+  const band = evaluateClipBand(dm);
+  const recommendation = recommendPhysicsLevels(dm);
+  const acc = fixtureRefs && fixtureRefs.accepted ? fixtureRefs.accepted : null;
+  const flg = fixtureRefs && fixtureRefs.flagged ? fixtureRefs.flagged : null;
+  const refSummary = acc ? {
+    fixture_file: acc.fixture_file || acc.file || null,
+    codec: acc.codec || null,
+    frame_count: acc.frame_count || 0,
+    luma_std: acc.luma_std,
+    frame_diff_mean: acc.frame_diff_mean,
+    near_dup_pct: acc.near_dup_pct,
+    near_dup_text: acc.near_dup_text,
+  } : null;
+
+  return {
+    file: pm ? `${label} (post-VP8)` : `${label} (pre-encode NV12)`,
+    source_kind: pm ? 'post_vp8_dump' : 'nv12_dump',
+    analyzed_at: new Date().toISOString(),
+    definition: DELIVERED_METRIC_DEF,
+    width: fin(b1.w, 0),
+    height: fin(b1.h, 0),
+    fps: fin(b2.d_pts_mean_ms, 0) > 0 ? Number((1000 / b2.d_pts_mean_ms).toFixed(2)) : 30,
+    codec: pm ? 'vp8' : 'nv12',
+    duration_s: (fin(b2.d_pts_mean_ms, 0) > 0 && dm.frame_count > 0) ? Number(((dm.frame_count * b2.d_pts_mean_ms) / 1000).toFixed(2)) : 0,
+    bitrate_kbps: (metrics && metrics.post_vp8 && metrics.post_vp8.bitrate) ? parseBitrateKbps(metrics.post_vp8.bitrate) : 0,
+    ...dm,
+    band,
+    recommendation,
+    accepted_ref: refSummary,
+    flagged_ref: flg ? {
+      fixture_file: flg.fixture_file || flg.file || null,
+      codec: flg.codec || null,
+      frame_count: flg.frame_count || 0,
+      luma_std: flg.luma_std,
+      frame_diff_mean: flg.frame_diff_mean,
+      near_dup_pct: flg.near_dup_pct,
+      near_dup_text: flg.near_dup_text,
+    } : null,
+    vs_accepted: refSummary ? {
+      luma_std_ratio: refSummary.luma_std > 1e-6 ? Number((dm.luma_std / refSummary.luma_std).toFixed(2)) : null,
+      frame_diff_ratio: refSummary.frame_diff_mean > 1e-6 ? Number((dm.frame_diff_mean / refSummary.frame_diff_mean).toFixed(2)) : null,
+      near_dup_delta_pct: Number((dm.near_dup_pct - refSummary.near_dup_pct).toFixed(2)),
+    } : null,
+  };
+}
+
 module.exports = {
   VP8_PROFILES,
-  STREAM_ANCHORS,
   NEAR_DUP_MAD_THRESH,
-  resolveSensorRef,
+  DELIVERED_METRIC_DEF,
+  computeDeliveredMetrics,
+  evaluateClipBand,
+  recommendPhysicsLevels,
   resolveVp8Profile,
   computePeriodicHoldMetrics,
   computeMetricRatios,
@@ -1493,6 +1707,7 @@ module.exports = {
   benchDumpFileAsync,
   evaluateOracleVerdict,
   summarizeDeliveredStream,
+  summarizeDumpAsDelivered,
   analyzeDeliveredVideoAsync,
   parseFfmpegProbeText,
   getFfmpegPath,

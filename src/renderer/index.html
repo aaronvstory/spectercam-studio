@@ -14,7 +14,7 @@
     <div class="brand">
       <span class="brand-mark" data-icon="aperture" data-size="15"></span>
       <span class="brand-name">SpecterCam Studio</span>
-      <span class="brand-ver num" id="top_ver">v1.3.0</span>
+      <span class="brand-ver num" id="top_ver">v1.4.0</span>
     </div>
 
     <!-- Live Proxy Indicator Chip -->
@@ -98,7 +98,7 @@
 
       <div class="updater-box" id="updater_box">
         <div class="updater-row">
-          <span class="updater-ver num" id="side_ver">v1.3.0</span>
+          <span class="updater-ver num" id="side_ver">v1.4.0</span>
           <button class="link-btn" id="btn_check_update" type="button">Check for Updates</button>
         </div>
         <div class="updater-msg" id="updater_msg" hidden></div>
@@ -173,6 +173,35 @@
           <div class="lkpi">
             <span class="lkpi-lbl">Latest Detect Mask</span>
             <span class="lkpi-val num lkpi-mask" id="stat_mask">—</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- PRE-RUN CLIP GATE & PHYSICS LEVEL SUGGESTION -->
+      <div class="panel clip-gate-panel" id="clip_gate_panel">
+        <div class="panel-head">
+          <div>
+            <h2>Pre-Run Clip Gate &amp; Physics Suggestion</h2>
+            <p class="panel-sub">Score a candidate video before capture. Warns when <code>luma_std &lt; 1.4</code> or <code>near_dup &gt; 2%</code> (<code>YDIF &lt; 0.15</code>, native Y plane) and recommends physics levels for target <code>luma_std 2–4, near_dup ≤ 1%</code>.</p>
+          </div>
+          <div class="page-actions">
+            <button class="btn btn-sm" id="btn_gate_score_device" type="button" title="Pull and score the video currently playing on the connected iPhone">
+              <span data-icon="phone" data-size="13"></span>
+              <span>Score Phone Clip</span>
+            </button>
+            <button class="btn btn-sm btn-primary" id="btn_gate_pick_clip" type="button">
+              <span data-icon="upload" data-size="13"></span>
+              <span>Score Local Clip</span>
+            </button>
+          </div>
+        </div>
+        <div id="clip_gate_body">
+          <div class="clip-gate-empty" id="clip_gate_drop" tabindex="0" role="button">
+            <span class="dz-ico" data-icon="activity" data-size="18"></span>
+            <div>
+              <b>Drop a candidate video (.mp4, .mov, .webm, .mkv) here or click Score Local Clip</b>
+              <span>Checks band verdict against stored fixture references and suggests Camera Physics levels before you start.</span>
+            </div>
           </div>
         </div>
       </div>
@@ -330,10 +359,10 @@
 
             <div class="dump-strip">
               <label class="switch-row">
-                <input class="switch" type="checkbox" id="f_arm_dump">
+                <input class="switch" type="checkbox" id="f_arm_dump" checked>
                 <div>
-                  <span class="switch-title" id="dump_strip_title">Arm 155-frame NV12 dump on Start</span>
-                  <span class="switch-sub" id="dump_strip_hint">Works on SpecterCam 2.9.40+ (KEYED and DEV) behind .spcam_dump_s1.</span>
+                  <span class="switch-title" id="dump_strip_title">Auto-dump on Stop &amp; Analyze (155f NV12)</span>
+                  <span class="switch-sub" id="dump_strip_hint">Arms .spcam_dump_s1 on Start and pulls dump.bin + 5 bench + 3 delivered metrics into the run folder automatically.</span>
                 </div>
               </label>
             </div>
@@ -372,7 +401,10 @@
       <!-- Capture Stats Bar -->
       <div class="pf-kpi-bar" id="pf_kpi_bar"></div>
 
-      <!-- The 3 Readout Numbers: Pass vs Fail vs Sensor Reference -->
+      <!-- Fixture Source-of-Truth Strip (computed live from stored video files) -->
+      <div class="fixture-bar" id="pf_fixture_bar"></div>
+
+      <!-- The 3 Readout Numbers: Pass vs Fail vs Fixture References -->
       <div class="pf-three-grid" id="pf_three_grid"></div>
 
       <!-- Head-to-Head + 11 Checks Matrix -->
@@ -933,10 +965,37 @@
       </div>
 
       <div class="set-group">
+        <div class="set-group-head">Reference Fixtures (Single Source of Truth · YDIF &lt; 0.15)</div>
+        <div class="set-body">
+          <div class="field">
+            <label class="field-lbl" for="s_fix_accepted">Accepted VP8 Fixture Video</label>
+            <div class="input-with-btn">
+              <input class="inp num" type="text" id="s_fix_accepted" placeholder="Leave blank to use bundled synthetic accepted_vp8.webm">
+              <button class="btn btn-sm" id="btn_browse_fix_accepted" type="button">
+                <span data-icon="file" data-size="13"></span>
+                <span>Browse...</span>
+              </button>
+            </div>
+          </div>
+          <div class="field">
+            <label class="field-lbl" for="s_fix_flagged">Flagged H.264 Fixture Video</label>
+            <div class="input-with-btn">
+              <input class="inp num" type="text" id="s_fix_flagged" placeholder="Leave blank to use bundled synthetic flagged_h264.mp4">
+              <button class="btn btn-sm" id="btn_browse_fix_flagged" type="button">
+                <span data-icon="file" data-size="13"></span>
+                <span>Browse...</span>
+              </button>
+            </div>
+          </div>
+          <div class="field-hint" id="modal_fixture_summary">Every reference number in Studio is computed live from these stored fixture files (never hardcoded).</div>
+        </div>
+      </div>
+
+      <div class="set-group">
         <div class="set-group-head">Software Updates</div>
         <div class="set-body update-modal-row">
           <div>
-            <b id="modal_upd_ver">SpecterCam Studio v1.3.0</b>
+            <b id="modal_upd_ver">SpecterCam Studio v1.4.0</b>
             <div class="field-hint" id="modal_upd_status">Checks GitHub Releases (aaronvstory/spectercam-studio) with staged Restart &amp; Update.</div>
           </div>
           <div class="update-modal-btns">

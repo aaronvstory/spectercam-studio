@@ -437,9 +437,9 @@ function armDump(ip, keyPath, frames = 155) {
   return { ok: true, message: `Armed ${n}-frame NV12 dump on ${info.device_model} (${ip}).` };
 }
 
-async function armDumpAsync(ip, keyPath, frames = 155) {
+async function armDumpAsync(ip, keyPath, frames = 155, existingInfo = null) {
   const n = Math.max(1, Math.min(360, Number(frames) || 155));
-  const info = await probeDeviceAsync(ip, keyPath);
+  const info = existingInfo || await probeDeviceAsync(ip, keyPath);
   if (!info.online) return { ok: false, message: info.error || 'Device unreachable' };
   if (!info.has_dumper) {
     return { ok: false, message: 'Installed SpecterCam build predates slot-1 dumper (upgrade to 2.9.40+ or DEV build). HAR and verdict logging still work.' };
@@ -447,6 +447,81 @@ async function armDumpAsync(ip, keyPath, frames = 155) {
   const r = await sshExecAsync(ip, keyPath, `rm -f /var/jb/tmp/spcam_s1_dump.bin /var/jb/tmp/spcam_s1_dump.bin.tmp && echo ${n} > /var/jb/tmp/.spcam_dump_s1`);
   if (r.rc !== 0) return { ok: false, message: r.stderr || 'Failed to arm dump' };
   return { ok: true, message: `Armed ${n}-frame NV12 dump on ${info.device_model} (${ip}).` };
+}
+
+// Wait briefly if the engine is finishing an atomic .tmp flush, then atomically pull /var/jb/tmp/spcam_s1_dump.bin.
+async function pullSlot1DumpAsync(ip, keyPath, localPath, { waitMs = 2500 } = {}) {
+  if (!ip) return { ok: false, size: 0, reason: 'no_ip' };
+  const maxAttempts = 5;
+  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+  let readyBytes = 0;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const chk = await sshExecAsync(
+      ip,
+      keyPath,
+      'SZ=0; TMP=0; [ -f /var/jb/tmp/spcam_s1_dump.bin ] && SZ=$(wc -c < /var/jb/tmp/spcam_s1_dump.bin 2>/dev/null | tr -d " "); [ -f /var/jb/tmp/spcam_s1_dump.bin.tmp ] && TMP=1; echo "$SZ $TMP"',
+      8000
+    );
+    if (chk.rc !== 0) return { ok: false, size: 0, reason: chk.error || 'ssh_failed' };
+    const [szStr, tmpStr] = (chk.stdout || '').trim().split(/\s+/);
+    const sz = Number(szStr) || 0;
+    const hasTmp = tmpStr === '1';
+    if (sz > 1024 && !hasTmp) {
+      readyBytes = sz;
+      break;
+    }
+    if (!hasTmp && sz <= 1024) {
+      break;
+    }
+    if (Date.now() >= deadline || attempt === maxAttempts - 1) {
+      if (hasTmp) return { ok: false, size: 0, reason: 'flush_in_progress' };
+      readyBytes = sz;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (readyBytes <= 1024) {
+    return { ok: false, size: 0, reason: 'empty_or_not_triggered' };
+  }
+  const partPath = `${localPath}.part_${process.pid}_${Date.now()}`;
+  try {
+    const pulled = await scpPullAsync(ip, keyPath, '/var/jb/tmp/spcam_s1_dump.bin', partPath, 30000);
+    if (pulled.rc === 0 && fs.existsSync(partPath)) {
+      let localSz = 0;
+      try { localSz = fs.statSync(partPath).size; } catch (_) {}
+      if (localSz > 1024) {
+        fs.renameSync(partPath, localPath);
+        return { ok: true, size: localSz, reason: 'pulled' };
+      }
+    }
+    try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (_) {}
+    return { ok: false, size: 0, reason: pulled.error || pulled.stderr || 'scp_failed' };
+  } catch (e) {
+    try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (_) {}
+    return { ok: false, size: 0, reason: e.message || 'pull_error' };
+  }
+}
+
+// Read-only pull of the active video clip on device (strictly restricted to expected iOS jailbreak/AppGroup spcam_media/current.<video> and <= maxBytes).
+async function pullActiveVideoClipAsync(ip, keyPath, remotePath, localPath, { maxBytes = 64 * 1024 * 1024 } = {}) {
+  if (!ip || !remotePath) return { ok: false, error: 'Missing device IP or remote clip path.' };
+  const validPrefix = remotePath.startsWith('/var/jb/') || remotePath.startsWith('/private/var/mobile/Containers/Shared/AppGroup/');
+  if (!validPrefix || !/^\/[A-Za-z0-9_./-]+\/spcam_media\/current\.(?:mp4|mov|webm|mkv|m4v)$/i.test(remotePath) || remotePath.includes('..')) {
+    return { ok: false, error: 'Active source path is not a readable spcam_media video file.' };
+  }
+  const szRes = await sshExecAsync(ip, keyPath, `[ -f '${remotePath}' ] && [ ! -L '${remotePath}' ] && wc -c < '${remotePath}' 2>/dev/null | tr -d " "`, 8000);
+  if (szRes.rc !== 0) return { ok: false, error: szRes.error || 'Could not inspect remote video clip.' };
+  const sz = Number((szRes.stdout || '').trim()) || 0;
+  if (sz <= 0) return { ok: false, error: 'Active remote video clip is empty or missing.' };
+  if (sz > maxBytes) {
+    const limMb = Math.round(maxBytes / 1048576);
+    return { ok: false, error: `Active remote clip (${Math.round(sz / 1048576)} MB) exceeds ${limMb} MB pull limit.` };
+  }
+  const pulled = await scpPullAsync(ip, keyPath, remotePath, localPath, 45000);
+  if (pulled.rc !== 0 || !fs.existsSync(localPath)) {
+    return { ok: false, error: pulled.error || pulled.stderr || 'Failed to pull active video clip.' };
+  }
+  return { ok: true, size: sz, path: localPath };
 }
 
 module.exports = {
@@ -463,6 +538,8 @@ module.exports = {
   probeDeviceAsync,
   armDump,
   armDumpAsync,
+  pullSlot1DumpAsync,
+  pullActiveVideoClipAsync,
   scpPull,
   scpPullAsync,
   expandHome,

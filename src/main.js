@@ -13,6 +13,7 @@ const updater = require('./updater');
 const { CaptureProxy } = require('./proxy');
 const { CameraTesterServer } = require('./tester');
 const { RunStore } = require('./store');
+const { FixtureManager } = require('./fixtures');
 
 const LABEL_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const BG = '#151619';
@@ -32,6 +33,7 @@ if (process.platform === 'darwin') {
 
 let mainWin = null;
 let store = null;
+let fixtureMgr = null;
 let settingsPath = null;
 let caDir = null;
 let proxy = null;
@@ -43,6 +45,7 @@ let livenessDeviceSnapshot = null;
 let livenessProbeStarted = false;
 let livenessProbePromise = null;
 let captureSeq = 0;
+let captureArmedDump = false;
 
 const VIDEO_EXTS = new Set(['.webm', '.mp4', '.mov', '.mkv']);
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
@@ -165,6 +168,8 @@ function defaultSettings() {
     vp8Bitrate: '936k',
     size: '480x640',
     exportDir: '',
+    acceptedFixturePath: '',
+    flaggedFixturePath: '',
   };
 }
 
@@ -232,11 +237,36 @@ function buildComparison(benchData, baseline) {
   };
 }
 
-function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, baseline, harData, pdfData, deliveredVideo, bundleFiles }) {
+function buildFixtureRefsBlock(fixtureRefs) {
+  if (!fixtureRefs) return null;
+  return {
+    definition: fixtureRefs.definition,
+    accepted: fixtureRefs.accepted ? {
+      fixture_file: fixtureRefs.accepted.fixture_file,
+      codec: fixtureRefs.accepted.codec,
+      frame_count: fixtureRefs.accepted.frame_count,
+      luma_std: fixtureRefs.accepted.luma_std,
+      frame_diff_mean: fixtureRefs.accepted.frame_diff_mean,
+      near_dup_pct: fixtureRefs.accepted.near_dup_pct,
+      near_dup_text: fixtureRefs.accepted.near_dup_text,
+    } : null,
+    flagged: fixtureRefs.flagged ? {
+      fixture_file: fixtureRefs.flagged.fixture_file,
+      codec: fixtureRefs.flagged.codec,
+      frame_count: fixtureRefs.flagged.frame_count,
+      luma_std: fixtureRefs.flagged.luma_std,
+      frame_diff_mean: fixtureRefs.flagged.frame_diff_mean,
+      near_dup_pct: fixtureRefs.flagged.near_dup_pct,
+      near_dup_text: fixtureRefs.flagged.near_dup_text,
+    } : null,
+  };
+}
+
+function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, baseline, harData, pdfData, deliveredVideo, bundleFiles, fixtureRefs }) {
   const comparison = buildComparison(metrics, baseline);
   const oracle = bench.evaluateOracleVerdict(metrics, baseline);
   return {
-    schema_version: '1.3.0',
+    schema_version: '1.4.0',
     label,
     run_folder: runFolder || '',
     created_at: new Date().toISOString(),
@@ -247,6 +277,7 @@ function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, 
     ratios: comparison ? comparison.ratios : [],
     oracle,
     delivered_video: deliveredVideo || null,
+    fixture_refs: buildFixtureRefsBlock(fixtureRefs),
     bundle_files: bundleFiles || null,
     har_summary: harData ? {
       file: harData.file,
@@ -340,15 +371,16 @@ async function saveRunInternal(payload, internalOpts = {}) {
   }
 
   let dumpLocal = null;
+  let dumpPullResult = null;
   if (payload.binPath && fs.existsSync(payload.binPath)) {
     dumpLocal = path.join(folderPath, 'dump.bin');
     if (path.resolve(payload.binPath) !== path.resolve(dumpLocal)) {
       fs.copyFileSync(payload.binPath, dumpLocal);
     }
-  } else if (payload.pullDevDump && info.has_dumper) {
+  } else if (payload.pullDevDump !== false && info.has_dumper && ip) {
     const dest = path.join(folderPath, 'dump.bin');
-    const pulled = await device.scpPullAsync(ip, sshKey, '/var/jb/tmp/spcam_s1_dump.bin', dest);
-    if (pulled.rc === 0 && fs.existsSync(dest) && fs.statSync(dest).size > 1024) {
+    dumpPullResult = await device.pullSlot1DumpAsync(ip, sshKey, dest, { waitMs: 2500 });
+    if (dumpPullResult.ok) {
       dumpLocal = dest;
     }
   }
@@ -362,6 +394,7 @@ async function saveRunInternal(payload, internalOpts = {}) {
   }
 
   const baseline = store.getBaseline();
+  const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
   const harData = harLocal ? har.analyzeHarFile(harLocal) : null;
 
   let pdfLocal = null;
@@ -387,7 +420,7 @@ async function saveRunInternal(payload, internalOpts = {}) {
       fs.copyFileSync(payload.livenessVideoPath, livenessVideoLocal);
     }
     try {
-      deliveredVideo = await bench.analyzeDeliveredVideoAsync(livenessVideoLocal, { baseline });
+      deliveredVideo = await bench.analyzeDeliveredVideoAsync(livenessVideoLocal, { fixtureRefs });
     } catch (_) {
       deliveredVideo = null;
     }
@@ -410,14 +443,24 @@ async function saveRunInternal(payload, internalOpts = {}) {
   }
 
   let metrics = null;
+  let dumpError = null;
   if (dumpLocal) {
-    metrics = await bench.benchDumpFileAsync(dumpLocal, {
-      baseline,
-      profile: vp8Profile,
-      targetSize,
-      bitrate,
-      runVp8: true,
-    });
+    try {
+      metrics = await bench.benchDumpFileAsync(dumpLocal, {
+        baseline,
+        profile: vp8Profile,
+        targetSize,
+        bitrate,
+        runVp8: true,
+      });
+      // Populate the 3 delivered-stream metrics from the post-VP8 dump when no separate LivenessVideo was attached yet
+      if (!deliveredVideo && metrics) {
+        deliveredVideo = bench.summarizeDumpAsDelivered(metrics, { label: 'dump.bin', fixtureRefs });
+      }
+    } catch (e) {
+      metrics = null;
+      dumpError = e.message || 'Dump analysis failed.';
+    }
   }
 
   const detectObserved = harData && harData.detect_summary && harData.detect_summary.total_frames > 0
@@ -442,6 +485,7 @@ async function saveRunInternal(payload, internalOpts = {}) {
     pdfData,
     deliveredVideo,
     bundleFiles,
+    fixtureRefs,
   });
   fs.writeFileSync(path.join(folderPath, 'oracle.json'), JSON.stringify(oracleBundle, null, 2), 'utf8');
 
@@ -476,7 +520,7 @@ async function saveRunInternal(payload, internalOpts = {}) {
   const streamSrc = deliveredVideo || (metrics && metrics.post_vp8 && metrics.post_vp8.metrics && metrics.post_vp8.metrics.bench2) || (metrics && metrics.bench2) || null;
   const vidLumaStd = streamSrc && typeof streamSrc.luma_std === 'number' ? streamSrc.luma_std.toFixed(3) : '-';
   const vidFrameDiff = streamSrc && typeof streamSrc.frame_diff_mean === 'number' ? streamSrc.frame_diff_mean.toFixed(3) : '-';
-  const vidNearDupPct = streamSrc && typeof streamSrc.near_dup_pct === 'number' ? `${streamSrc.near_dup_pct.toFixed(1)}%` : '-';
+  const vidNearDupPct = streamSrc && typeof streamSrc.near_dup_pct === 'number' ? `${streamSrc.near_dup_pct.toFixed(2)}%` : '-';
   const vidNearDupText = streamSrc && streamSrc.near_dup_text ? streamSrc.near_dup_text : '-';
   const vidFrames = deliveredVideo ? String(deliveredVideo.frame_count) : (metrics && metrics.bench1 ? String(metrics.bench1.frames) : '-');
 
@@ -533,6 +577,9 @@ async function saveRunInternal(payload, internalOpts = {}) {
     runDir: folderPath,
     runFolder: folderName,
     mirroredDir,
+    dumpPulled: Boolean(dumpLocal),
+    dumpPullResult,
+    dumpError,
     analysis: {
       label,
       runDir: folderPath,
@@ -543,6 +590,7 @@ async function saveRunInternal(payload, internalOpts = {}) {
       comparison: oracleBundle.comparison,
       oracle: oracleBundle.oracle,
       delivered_video: deliveredVideo,
+      fixture_refs: fixtureRefs,
       bundle: readBundleInfo(store.getRunFilePaths(label)),
       har: harData,
       pdf: pdfData,
@@ -646,6 +694,9 @@ app.whenReady().then(async () => {
   const runsDir = path.join(userData, 'runs');
   const bundledBase = path.join(__dirname, '..', 'assets', 'sensor_arm0.json');
   store = new RunStore(runsDir, bundledBase);
+  fixtureMgr = new FixtureManager({ userDataDir: userData });
+  // Pre-warm fixture metrics in the background so Pass vs Fail + Clip Gate are instant
+  fixtureMgr.getReferences(loadSettings()).catch(() => {});
 
   proxy = new CaptureProxy();
   proxy.on('stats', (st) => {
@@ -669,19 +720,89 @@ app.whenReady().then(async () => {
   tester.on('state', (st) => sendToRenderer('studio:tester-state', st));
   await tester.start({ httpsPort: 8443, httpPort: 8444, caDir }).catch((e) => console.warn('tester start:', e.message));
 
-  ipcMain.handle('studio:meta', () => ({
-    version: app.getVersion(),
-    platform: process.platform,
-    isPackaged: app.isPackaged,
-    runsDir: store.runsDir,
-    ffmpegPath: bench.getFfmpegPath(),
-    vp8Profiles: bench.VP8_PROFILES,
-    settings: loadSettings(),
-    proxy: proxy.getStatus(),
-    tester: tester.getStatus(),
-    updateStatus,
-    releasesUrl: updater.RELEASES_URL,
-  }));
+  ipcMain.handle('studio:meta', async () => {
+    const cfg = loadSettings();
+    const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
+    return {
+      version: app.getVersion(),
+      platform: process.platform,
+      isPackaged: app.isPackaged,
+      runsDir: store.runsDir,
+      ffmpegPath: bench.getFfmpegPath(),
+      vp8Profiles: bench.VP8_PROFILES,
+      metricDef: bench.DELIVERED_METRIC_DEF,
+      fixtureRefs,
+      settings: cfg,
+      proxy: proxy.getStatus(),
+      tester: tester.getStatus(),
+      updateStatus,
+      releasesUrl: updater.RELEASES_URL,
+    };
+  });
+
+  ipcMain.handle('studio:getFixtureRefs', async (_, { force = false } = {}) => {
+    const cfg = loadSettings();
+    return fixtureMgr.getReferences(cfg, { force: Boolean(force) });
+  });
+
+  ipcMain.handle('studio:scoreClip', async (_, { filePath } = {}) => {
+    if (!filePath || typeof filePath !== 'string') {
+      return { ok: false, error: 'Selected media file not found.' };
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    if (!VIDEO_EXTS.has(ext)) {
+      return { ok: false, error: 'Unsupported video type. Select an .mp4, .mov, .webm, or .mkv file.' };
+    }
+    if (!fs.existsSync(filePath)) {
+      return { ok: false, error: 'Selected media file not found.' };
+    }
+    try {
+      const cfg = loadSettings();
+      const fixtureRefs = await fixtureMgr.getReferences(cfg).catch(() => null);
+      const score = await bench.analyzeDeliveredVideoAsync(filePath, { fixtureRefs, sourceKind: 'candidate_clip' });
+      return { ok: true, score, fixtureRefs };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not score media file.' };
+    }
+  });
+
+  ipcMain.handle('studio:scoreDeviceClip', async () => {
+    const cfg = loadSettings();
+    if (!cfg.ip) return { ok: false, error: 'Configure your iPhone IP first.' };
+    const info = await device.probeDeviceAsync(cfg.ip, cfg.sshKey);
+    if (!info.online) return { ok: false, error: info.error || 'iPhone unreachable.' };
+    if (info.source_mode !== 'video' || !info.source_path || info.source_path === 'none') {
+      return {
+        ok: false,
+        error: `Active phone source is "${info.source_mode || 'idle'}" (${path.basename(info.source_path || 'none')}). Pick a video clip on the phone or select a local video file to score.`,
+      };
+    }
+    const rawExt = path.extname(info.source_path).toLowerCase();
+    const ext = /^\.[a-z0-9]{2,5}$/.test(rawExt) ? rawExt : '.mov';
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spcam-gate-'));
+    const tmpClip = path.join(tmpDir, `clip${ext}`);
+    try {
+      const pulled = await device.pullActiveVideoClipAsync(cfg.ip, cfg.sshKey, info.source_path, tmpClip);
+      if (!pulled.ok) return { ok: false, error: pulled.error || 'Could not pull active clip from iPhone.' };
+      const fixtureRefs = await fixtureMgr.getReferences(cfg).catch(() => null);
+      const score = await bench.analyzeDeliveredVideoAsync(tmpClip, { fixtureRefs, sourceKind: 'device_active_clip' });
+      score.file = `${path.basename(info.source_path)} (iPhone · ${(info.source_sha1 || '').slice(0, 8)})`;
+      return {
+        ok: true,
+        score,
+        fixtureRefs,
+        deviceSource: {
+          mode: info.source_mode,
+          file: path.basename(info.source_path),
+          sha1: info.source_sha1,
+        },
+      };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not score active phone clip.' };
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+    }
+  });
 
   ipcMain.handle('studio:testerStatus', () => tester.getStatus());
   ipcMain.handle('studio:testerStart', async () => {
@@ -707,6 +828,12 @@ app.whenReady().then(async () => {
     const merged = saveSettings(next || {});
     if (merged.proxyPort && Number(merged.proxyPort) !== Number(prev.proxyPort)) {
       await ensureProxyListening(merged.proxyPort).catch(() => {});
+    }
+    if (
+      fixtureMgr &&
+      (merged.acceptedFixturePath !== prev.acceptedFixturePath || merged.flaggedFixturePath !== prev.flaggedFixturePath)
+    ) {
+      await fixtureMgr.getReferences(merged, { force: true }).catch(() => {});
     }
     return merged;
   });
@@ -753,12 +880,13 @@ app.whenReady().then(async () => {
     await proxy.stop();
     return { ok: true, status: proxy.getStatus() };
   });
-  ipcMain.handle('studio:proxyStartCapture', async (_, { armDevDump = false, vp8Profile } = {}) => {
+  ipcMain.handle('studio:proxyStartCapture', async (_, { armDevDump = true, vp8Profile } = {}) => {
     try {
       captureSeq++;
       livenessDeviceSnapshot = null;
       livenessProbeStarted = false;
       livenessProbePromise = null;
+      captureArmedDump = false;
       await ensureProxyListening();
       const status = proxy.beginRecording();
       const cfg = loadSettings();
@@ -767,8 +895,9 @@ app.whenReady().then(async () => {
       let armResult = null;
       if (cfg.ip) {
         deviceInfo = await device.probeDeviceAsync(cfg.ip, cfg.sshKey);
-        if (armDevDump && deviceInfo.online && deviceInfo.has_dumper) {
-          armResult = await device.armDumpAsync(cfg.ip, cfg.sshKey, prof.frames || 155);
+        if (armDevDump !== false && deviceInfo.online && deviceInfo.has_dumper) {
+          armResult = await device.armDumpAsync(cfg.ip, cfg.sshKey, prof.frames || 155, deviceInfo);
+          captureArmedDump = Boolean(armResult && armResult.ok);
         }
       }
       return { ok: true, status, device: deviceInfo, armResult };
@@ -791,13 +920,17 @@ app.whenReady().then(async () => {
       await Promise.race([pendingProbe, new Promise((r) => setTimeout(r, 3000))]).catch(() => {});
     }
     const snap = livenessDeviceSnapshot;
+    const wasArmed = captureArmedDump;
     captureSeq++;
     livenessDeviceSnapshot = null;
     livenessProbeStarted = false;
     livenessProbePromise = null;
+    captureArmedDump = false;
+    const shouldPullDump = Boolean(wasArmed && payload.pullDevDump !== false && !payload.binPath);
     const saved = await saveRunInternal({
       ...payload,
       label,
+      pullDevDump: shouldPullDump,
       harPath: fs.existsSync(harDest) ? harDest : payload.harPath,
     }, {
       runFolder,
@@ -935,8 +1068,9 @@ app.whenReady().then(async () => {
         benchData = parsed;
       }
     }
+    const cfg = loadSettings();
+    const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
     if (!benchData && paths.binPath && fs.existsSync(paths.binPath)) {
-      const cfg = loadSettings();
       benchData = await bench.benchDumpFileAsync(paths.binPath, {
         baseline,
         profile: (manifest && manifest.vp8_profile) || cfg.vp8Profile || 'ingest',
@@ -944,8 +1078,10 @@ app.whenReady().then(async () => {
     }
     if (!deliveredVideo && paths.livenessVideoPath && fs.existsSync(paths.livenessVideoPath)) {
       try {
-        deliveredVideo = await bench.analyzeDeliveredVideoAsync(paths.livenessVideoPath, { baseline });
+        deliveredVideo = await bench.analyzeDeliveredVideoAsync(paths.livenessVideoPath, { fixtureRefs });
       } catch (_) {}
+    } else if (!deliveredVideo && benchData) {
+      deliveredVideo = bench.summarizeDumpAsDelivered(benchData, { label: 'dump.bin', fixtureRefs });
     }
     const harData = paths.harPath && fs.existsSync(paths.harPath) ? har.analyzeHarFile(paths.harPath) : null;
     if (!pdfData && paths.pdfPath && fs.existsSync(paths.pdfPath)) {
@@ -965,6 +1101,7 @@ app.whenReady().then(async () => {
       comparison: buildComparison(benchData, baseline),
       oracle: bench.evaluateOracleVerdict(benchData, baseline),
       delivered_video: deliveredVideo,
+      fixture_refs: fixtureRefs,
       bundle: readBundleInfo(paths),
       har: harData,
       pdf: pdfData,
@@ -987,6 +1124,8 @@ app.whenReady().then(async () => {
 
     const { folderName, folderPath } = store.ensureRunDir(label);
     const baseline = store.getBaseline();
+    const cfg = loadSettings();
+    const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
     const existingPaths = store.getRunFilePaths(label);
     const harData = existingPaths.harPath && fs.existsSync(existingPaths.harPath)
       ? har.analyzeHarFile(existingPaths.harPath)
@@ -1032,7 +1171,7 @@ app.whenReady().then(async () => {
     if (classified.livenessVideo) {
       const ext = path.extname(classified.livenessVideo).toLowerCase() || '.webm';
       const destVid = path.join(folderPath, `liveness_video${ext}`);
-      const analyzed = await bench.analyzeDeliveredVideoAsync(classified.livenessVideo, { baseline });
+      const analyzed = await bench.analyzeDeliveredVideoAsync(classified.livenessVideo, { fixtureRefs });
       stageReplace(classified.livenessVideo, destVid, 'liveness_video', VIDEO_EXTS, ext);
       deliveredVideo = { ...analyzed, file: path.basename(destVid) };
       attachedNames.push(path.basename(destVid));
@@ -1071,11 +1210,13 @@ app.whenReady().then(async () => {
         pdfData,
         deliveredVideo,
         bundleFiles,
+        fixtureRefs,
       });
     } else {
-      bundle.schema_version = '1.3.0';
+      bundle.schema_version = '1.4.0';
       if (pdfData) bundle.vendor_pdf = pdfData;
       if (deliveredVideo) bundle.delivered_video = deliveredVideo;
+      if (fixtureRefs) bundle.fixture_refs = buildFixtureRefsBlock(fixtureRefs);
       bundle.bundle_files = bundleFiles;
     }
     fs.writeFileSync(oraclePath, JSON.stringify(bundle, null, 2), 'utf8');
@@ -1089,13 +1230,12 @@ app.whenReady().then(async () => {
     if (deliveredVideo) {
       patch.vid_luma_std = deliveredVideo.luma_std.toFixed(3);
       patch.vid_frame_diff = deliveredVideo.frame_diff_mean.toFixed(3);
-      patch.vid_near_dup_pct = `${deliveredVideo.near_dup_pct.toFixed(1)}%`;
+      patch.vid_near_dup_pct = `${deliveredVideo.near_dup_pct.toFixed(2)}%`;
       patch.vid_near_dup_text = deliveredVideo.near_dup_text;
       patch.vid_frames = String(deliveredVideo.frame_count);
     }
     const updatedRow = store.updateRow(label, patch);
 
-    const cfg = loadSettings();
     if (cfg.exportDir) store.mirrorToExportDir(cfg.exportDir, folderName);
 
     const analysis = await loadRunAnalysis(label);
@@ -1118,8 +1258,9 @@ app.whenReady().then(async () => {
     }
   });
 
-  ipcMain.handle('studio:getPassFailSummary', () => {
-    const baseline = store.getBaseline();
+  ipcMain.handle('studio:getPassFailSummary', async () => {
+    const cfg = loadSettings();
+    const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
     const rows = store.listRows();
     const runItems = [];
     const seenPdfTx = new Set();
@@ -1261,8 +1402,6 @@ app.whenReady().then(async () => {
       };
     });
 
-    const sensorRef = bench.resolveSensorRef(baseline);
-
     // Count historical "Other attempts" excluded for Document Expired without double-counting the run's own primary attempt
     const excludedRunLabels = new Set(excludedRuns.map((x) => x.label));
     const excludedOtherAttempts = pdfAttemptRows.filter(
@@ -1272,9 +1411,10 @@ app.whenReady().then(async () => {
 
     return {
       anchors: {
-        sensor: sensorRef,
-        passed_vp8: bench.STREAM_ANCHORS.passed_vp8,
-        flagged_vp8: bench.STREAM_ANCHORS.flagged_vp8,
+        definition: (fixtureRefs && fixtureRefs.definition) || bench.DELIVERED_METRIC_DEF,
+        accepted: fixtureRefs ? fixtureRefs.accepted : null,
+        flagged: fixtureRefs ? fixtureRefs.flagged : null,
+        errors: fixtureRefs ? fixtureRefs.errors : null,
       },
       stats: {
         eligible_runs: eligibleRuns.length,
@@ -1325,10 +1465,16 @@ app.whenReady().then(async () => {
       if (fs.existsSync(oraclePath)) {
         try { existingBundle = JSON.parse(fs.readFileSync(oraclePath, 'utf8')); } catch (_) {}
       }
+      const cfg = loadSettings();
+      const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
       const harData = paths.harPath && fs.existsSync(paths.harPath) ? har.analyzeHarFile(paths.harPath) : null;
       const pdfData = existingBundle && existingBundle.vendor_pdf
         ? existingBundle.vendor_pdf
         : (paths.pdfPath && fs.existsSync(paths.pdfPath) ? pdfParser.parseVendorPdf(paths.pdfPath, { harData }) : null);
+      const existingDv = existingBundle ? existingBundle.delivered_video : null;
+      const nextDv = (existingDv && (!existingDv.source_kind || existingDv.source_kind === 'delivered_video'))
+        ? existingDv
+        : (bench.summarizeDumpAsDelivered(metrics, { label: 'dump.bin', fixtureRefs }) || existingDv);
 
       const bundle = buildOracleBundle({
         label,
@@ -1339,8 +1485,9 @@ app.whenReady().then(async () => {
         baseline,
         harData,
         pdfData,
-        deliveredVideo: existingBundle ? existingBundle.delivered_video : null,
+        deliveredVideo: nextDv,
         bundleFiles: existingBundle ? existingBundle.bundle_files : null,
+        fixtureRefs,
       });
       fs.writeFileSync(oraclePath, JSON.stringify(bundle, null, 2), 'utf8');
 
@@ -1363,7 +1510,6 @@ app.whenReady().then(async () => {
         patch.post_8x8_db = (pm.bench5.fft_8x8_peak_db >= 0 ? '+' : '') + pm.bench5.fft_8x8_peak_db.toFixed(2) + 'dB';
       }
       store.updateRow(label, patch);
-      const cfg = loadSettings();
       if (cfg.exportDir) store.mirrorToExportDir(cfg.exportDir, folderName);
 
       const analysis = await loadRunAnalysis(label);
@@ -1412,11 +1558,14 @@ app.whenReady().then(async () => {
         };
       }
       if (VIDEO_EXTS.has(ext)) {
-        const dv = await bench.analyzeDeliveredVideoAsync(filePath, { baseline });
+        const cfg = loadSettings();
+        const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
+        const dv = await bench.analyzeDeliveredVideoAsync(filePath, { fixtureRefs });
         return {
           ok: true,
           kind: 'video',
           delivered_video: dv,
+          fixture_refs: fixtureRefs,
           label: path.basename(filePath),
         };
       }

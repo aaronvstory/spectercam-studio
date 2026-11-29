@@ -1278,8 +1278,97 @@ body[data-platform="mac"] .topbar {
   border: 1px solid rgba(245, 158, 11, 0.35);
 }
 
+/* Pre-Run Clip Gate & Physics Level Suggestion */
+.clip-gate-panel { margin-bottom: 14px; }
+.clip-gate-empty {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px dashed var(--line-2);
+  background: var(--g0);
+  cursor: pointer;
+  transition: border-color 0.15s;
+}
+.clip-gate-empty:hover, .clip-gate-empty.drag { border-color: var(--accent); }
+.clip-gate-empty b { display: block; font-size: 13px; color: var(--ink); }
+.clip-gate-empty span { display: block; font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+
+.gate-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  margin-bottom: 12px;
+}
+.gate-banner.tone-pass { background: rgba(52, 211, 153, 0.08); border-color: rgba(52, 211, 153, 0.35); }
+.gate-banner.tone-warn { background: rgba(245, 158, 11, 0.10); border-color: rgba(245, 158, 11, 0.42); }
+.gate-banner.tone-fail { background: rgba(248, 113, 113, 0.10); border-color: rgba(248, 113, 113, 0.42); }
+.gate-banner-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.gate-banner-copy b { display: block; font-size: 13px; color: var(--ink); }
+.gate-banner-copy span { display: block; font-size: 11.5px; color: var(--ink-2); margin-top: 2px; }
+
+.gate-metrics-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.gate-rec-box {
+  background: var(--g2);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 9px;
+  padding: 10px 14px;
+}
+.gate-rec-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.gate-rec-head b { font-size: 12.5px; color: var(--ink); }
+.gate-rec-head span { font-size: 11px; color: var(--accent); }
+.gate-rec-reason { font-size: 11.5px; color: var(--ink-2); margin-top: 8px; }
+
+/* Fixture Source-of-Truth Strip */
+.fixture-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  background: var(--g1);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 11.5px;
+}
+.fixture-bar-items { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.fixture-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: var(--g2);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+}
+.fixture-chip.acc { border-color: rgba(52, 211, 153, 0.35); }
+.fixture-chip.flg { border-color: rgba(248, 113, 113, 0.35); }
+.fixture-chip b { color: var(--ink); font-weight: 600; }
+.fixture-def { color: var(--ink-3); font-size: 11px; }
+
 @media (max-width: 1060px) {
   .pf-kpi-bar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .pf-three-grid { grid-template-columns: 1fr; }
+  .gate-metrics-row { grid-template-columns: 1fr; }
   .bundle-grid { grid-template-columns: 1fr; }
 }

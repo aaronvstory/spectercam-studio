@@ -6,8 +6,11 @@
 
   const S = {
     meta: null,
-    settings: { ip: '', sshKey: '', proxyPort: 8888, vp8Profile: 'ingest', vp8Bitrate: '936k', size: '480x640', exportDir: '' },
+    settings: { ip: '', sshKey: '', proxyPort: 8888, vp8Profile: 'ingest', vp8Bitrate: '936k', size: '480x640', exportDir: '', acceptedFixturePath: '', flaggedFixturePath: '' },
     device: null,
+    fixtureRefs: null,
+    clipGateScore: null,
+    armDumpUserChoice: null,
     proxy: null,
     tester: null,
     probing: false,
@@ -358,15 +361,25 @@
       `;
 
       armChk.disabled = !d.has_dumper;
-      if (!d.has_dumper) armChk.checked = false;
+      if (!d.has_dumper) {
+        armChk.checked = false;
+      } else if (S.armDumpUserChoice === null) {
+        armChk.checked = true;
+      } else {
+        armChk.checked = S.armDumpUserChoice;
+      }
+      const gateDevBtn = $('btn_gate_score_device');
+      if (gateDevBtn) gateDevBtn.disabled = false;
       const armFrames = S.vp8Profile === 'legacy' ? 60 : 155;
       dumpHint.textContent = d.has_dumper
-        ? `Ready on ${model} (v${d.build_ver}). Captures and pulls ${armFrames} raw NV12 frames automatically.`
+        ? `Auto-dump active on ${model} (v${d.build_ver}). Arms ${armFrames}f on Start and pulls dump.bin + 5 bench + 3 delivered metrics on Stop & Analyze.`
         : 'Requires SpecterCam 2.9.40+ or DEV build for on-device NV12 dumps.';
       return;
     }
 
     const hasIp = !!S.settings.ip;
+    const gateDevBtn = $('btn_gate_score_device');
+    if (gateDevBtn) gateDevBtn.disabled = !hasIp;
     pill.className = `conn-pill${d && d.error ? ' error' : ''}`;
     dot.className = `dot${d && d.error ? ' bad' : ''}`;
     text.textContent = hasIp && d && d.error ? `Offline · ${S.settings.ip}` : 'Not connected';
@@ -482,6 +495,10 @@
   async function toggleCapture() {
     const btn = $('btn_capture_main');
     if (!S.capturing) {
+      if (S.clipGateScore && S.clipGateScore.band && S.clipGateScore.band.warn) {
+        toast(`Clip gate warning: ${S.clipGateScore.band.summary} — recommended: ${S.clipGateScore.recommendation.summary}`, { tone: 'bad', ms: 5500 });
+        logActivity(`Pre-run clip gate warning: ${S.clipGateScore.band.summary}`, 'bad');
+      }
       btn.disabled = true;
       try {
         const res = await api.proxyStartCapture({
@@ -543,7 +560,8 @@
 
       const st = res.captureStats || {};
       const folderInfo = res.runFolder ? ` → runs/${res.runFolder}/` : '';
-      logActivity(`Stopped & saved "${res.row.label}"${folderInfo} (${st.requests || 0} reqs, ${st.wsFrames || 0} WS frames, ${st.detectEvents || 0} detect)`, 'ok');
+      const dumpNote = res.dumpPulled ? ', + dump.bin (5 bench + 3 delivered)' : '';
+      logActivity(`Stopped & saved "${res.row.label}"${folderInfo} (${st.requests || 0} reqs, ${st.wsFrames || 0} WS frames, ${st.detectEvents || 0} detect${dumpNote})`, 'ok');
       toast(`Saved run folder "${res.runFolder || res.row.label}"`, {
         tone: 'ok',
         action: { label: 'Open Run Folder', onClick: () => api.openRunFolder(res.row.label) },
@@ -676,7 +694,7 @@
         mask: S.mask,
         vp8Profile: S.vp8Profile,
         notes,
-        pullDevDump: $('f_arm_dump').checked && !S.binPath,
+        pullDevDump: false,
         binPath: S.binPath,
         harPath: S.harPath,
         pdfPath: S.pdfPath,
@@ -988,6 +1006,155 @@
     if (S.drawerLabel === targetLabel) openDrawer(targetLabel);
   }
 
+  // ==================== PRE-RUN CLIP GATE & LEVEL SUGGESTION ====================
+  function renderPhysicsRecHtml(rec) {
+    if (!rec || !rec.levels) return '';
+    const lv = rec.levels;
+    const chip = (name, v) => `<span class="flag-chip${v > 0 ? ' on' : ''}">${name}: ${v > 0 ? `L${v}` : 'OFF'}</span>`;
+    return `
+      <div class="gate-rec-box">
+        <div class="gate-rec-head">
+          <b>Recommended Camera Physics Set</b>
+          <span class="num">Target: ${esc(rec.target)} · Projected luma_std ~${isNum(rec.projected_luma_std) ? rec.projected_luma_std.toFixed(2) : '—'}</span>
+        </div>
+        <div class="dev-flags">
+          ${chip('Flicker', lv.phys_flicker)}
+          ${chip('AE/AWB', lv.phys_aeawb)}
+          ${chip('Vignette', lv.phys_vignette)}
+          ${chip('Focus', lv.phys_focus)}
+          ${chip('Shutter', lv.phys_shutter)}
+        </div>
+        <div class="gate-rec-reason">${esc(rec.reason)}</div>
+      </div>
+    `;
+  }
+
+  function renderClipGate(score) {
+    const body = $('clip_gate_body');
+    if (!body) return;
+    if (!score) {
+      body.innerHTML = `
+        <div class="clip-gate-empty" id="clip_gate_drop" tabindex="0" role="button">
+          <span class="dz-ico" data-icon="activity" data-size="18"></span>
+          <div>
+            <b>Drop a candidate video (.mp4, .mov, .webm, .mkv) here or click Score Local Clip</b>
+            <span>Checks band verdict against stored fixture references and suggests Camera Physics levels before you start.</span>
+          </div>
+        </div>
+      `;
+      window.StudioIcons.hydrateIcons(body);
+      bindClipGateDrop();
+      return;
+    }
+
+    const band = score.band || { tone: 'warn', label: 'Scored', summary: '', warn: false };
+    const acc = (S.fixtureRefs && S.fixtureRefs.accepted) || score.accepted_ref || null;
+    const flg = (S.fixtureRefs && S.fixtureRefs.flagged) || score.flagged_ref || null;
+    const accFile = acc && (acc.fixture_file || acc.file) ? (acc.fixture_file || acc.file) : 'no fixture';
+    const flgFile = flg && (flg.fixture_file || flg.file) ? (flg.fixture_file || flg.file) : 'no fixture';
+
+    const std = isNum(score.luma_std) ? score.luma_std : null;
+    const diff = isNum(score.frame_diff_mean) ? score.frame_diff_mean : null;
+    const dupPct = isNum(score.near_dup_pct) ? score.near_dup_pct : null;
+    const thresh = isNum(score.near_dup_thresh) ? score.near_dup_thresh : 0.15;
+
+    body.innerHTML = `
+      <div class="gate-banner tone-${esc(band.tone)}">
+        <div class="gate-banner-left">
+          <span class="badge-st badge-${esc(band.tone)}">${esc(band.label)}</span>
+          <div class="gate-banner-copy">
+            <b>${esc(score.file)} · ${Number(score.width) || 0}×${Number(score.height) || 0} @ ${Number(score.fps) || 0} fps · ${Number(score.frame_count) || 0} frames (${esc(score.codec || 'video')})</b>
+            <span>${esc(band.summary)}</span>
+          </div>
+        </div>
+        <button class="btn btn-ghost btn-xs" id="btn_gate_clear" type="button">Clear</button>
+      </div>
+      <div class="gate-metrics-row">
+        <div class="bvm-card">
+          <span class="bvm-lbl">Luma Std (per-frame Y)</span>
+          <b class="bvm-val num" style="color:${std !== null && std < 1.4 ? 'var(--bad)' : 'var(--ok)'}">${std !== null ? std.toFixed(3) : '—'}</b>
+          <span class="bvm-ref num">Gate: &ge; 1.400 (target 2–4)</span>
+          <span class="bvm-cmp num">${acc && isNum(acc.luma_std) ? `Accepted [${esc(accFile)}]: ${acc.luma_std.toFixed(3)}` : 'Accepted: —'}${flg && isNum(flg.luma_std) ? ` · Flagged [${esc(flgFile)}]: ${flg.luma_std.toFixed(3)}` : ''}</span>
+        </div>
+        <div class="bvm-card">
+          <span class="bvm-lbl">Frame-Diff Mean (YDIF)</span>
+          <b class="bvm-val num">${diff !== null ? diff.toFixed(3) : '—'}</b>
+          <span class="bvm-ref num">Definition: native yuv420p Y</span>
+          <span class="bvm-cmp num">${acc && isNum(acc.frame_diff_mean) ? `Accepted [${esc(accFile)}]: ${acc.frame_diff_mean.toFixed(3)}` : 'Accepted: —'}${flg && isNum(flg.frame_diff_mean) ? ` · Flagged [${esc(flgFile)}]: ${flg.frame_diff_mean.toFixed(3)}` : ''}</span>
+        </div>
+        <div class="bvm-card">
+          <span class="bvm-lbl">Near-Duplicates (YDIF &lt; ${thresh})</span>
+          <b class="bvm-val num" style="color:${dupPct !== null && dupPct > 2.0 ? 'var(--bad)' : 'var(--ok)'}">${esc(score.near_dup_text || '—')}</b>
+          <span class="bvm-ref num">Gate: &le; 2.00% (target &le; 1.00%)</span>
+          <span class="bvm-cmp num">${acc && acc.near_dup_text ? `Accepted [${esc(accFile)}]: ${esc(acc.near_dup_text)}` : 'Accepted: —'}${flg && flg.near_dup_text ? ` · Flagged [${esc(flgFile)}]: ${esc(flg.near_dup_text)}` : ''}</span>
+        </div>
+      </div>
+      ${renderPhysicsRecHtml(score.recommendation)}
+    `;
+    const clr = $('btn_gate_clear');
+    if (clr) clr.onclick = () => { S.clipGateScore = null; renderClipGate(null); };
+  }
+
+  function bindClipGateDrop() {
+    const dz = $('clip_gate_drop');
+    if (!dz) return;
+    dz.onclick = () => scoreLocalClipFlow();
+    dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('drag'); };
+    dz.ondragleave = () => dz.classList.remove('drag');
+    dz.ondrop = (e) => {
+      e.preventDefault();
+      dz.classList.remove('drag');
+      const file = e.dataTransfer.files[0];
+      if (!file) return;
+      const fp = api.pathForFile(file);
+      if (fp) scoreLocalClipFlow(fp);
+    };
+  }
+
+  async function scoreLocalClipFlow(directPath = null) {
+    let fp = directPath;
+    if (!fp) {
+      const picked = await api.pickFile({
+        title: 'Select candidate video clip to score before capture',
+        filters: [
+          { name: 'Video Clips', extensions: ['mp4', 'mov', 'webm', 'mkv'] },
+          { name: 'All Files', extensions: ['*'] },
+        ],
+      });
+      if (!picked || !picked.path) return;
+      fp = picked.path;
+    }
+    const dismiss = toast(`Scoring ${fp.split(/[/\\]/).pop()}...`, { ms: 15000 });
+    const res = await api.scoreClip(fp);
+    dismiss();
+    if (!res || !res.ok) {
+      toast((res && res.error) || 'Could not score clip.', { tone: 'bad' });
+      return;
+    }
+    if (res.fixtureRefs) S.fixtureRefs = res.fixtureRefs;
+    S.clipGateScore = res.score;
+    renderClipGate(res.score);
+    const tone = res.score.band && res.score.band.warn ? 'bad' : 'ok';
+    logActivity(`Clip gate: ${res.score.file} -> ${res.score.band.label} (std ${res.score.luma_std.toFixed(3)}, diff ${res.score.frame_diff_mean.toFixed(3)}, dup ${res.score.near_dup_text})`, tone);
+    toast(`${res.score.band.label} · ${res.score.recommendation.summary}`, { tone, ms: 5000 });
+  }
+
+  async function scoreDeviceClipFlow() {
+    const dismiss = toast('Pulling & scoring active video clip from iPhone...', { ms: 20000 });
+    const res = await api.scoreDeviceClip();
+    dismiss();
+    if (!res || !res.ok) {
+      toast((res && res.error) || 'Could not score active iPhone clip.', { tone: 'bad', ms: 5000 });
+      return;
+    }
+    if (res.fixtureRefs) S.fixtureRefs = res.fixtureRefs;
+    S.clipGateScore = res.score;
+    renderClipGate(res.score);
+    const tone = res.score.band && res.score.band.warn ? 'bad' : 'ok';
+    logActivity(`Phone clip gate: ${res.score.file} -> ${res.score.band.label} (${res.score.recommendation.summary})`, tone);
+    toast(`${res.score.band.label} · ${res.score.recommendation.summary}`, { tone, ms: 5000 });
+  }
+
   function renderBackendBundleSection(rA) {
     const wrap = $('oracle_bundle_wrap');
     if (!wrap) return;
@@ -1002,43 +1169,58 @@
     }
     wrap.hidden = false;
 
-    const ref = (dv && dv.sensor_ref) || { luma_std: 1.375, frame_diff_mean: 1.658, near_dup_pct: 0.0 };
-    const refLuma = isNum(ref.luma_std) ? ref.luma_std : 1.375;
-    const refDiff = isNum(ref.frame_diff_mean) ? ref.frame_diff_mean : 1.658;
-    const refDup = isNum(ref.near_dup_pct) ? ref.near_dup_pct : 0.0;
-    const ratioTxt = (val, base) => (isNum(val) && base > 0 ? `${(val / base).toFixed(2)}× sensor` : '—');
+    const acc = (dv && dv.accepted_ref) || (rA && rA.fixture_refs && rA.fixture_refs.accepted) || (S.fixtureRefs && S.fixtureRefs.accepted) || null;
+    const flg = (dv && dv.flagged_ref) || (rA && rA.fixture_refs && rA.fixture_refs.flagged) || (S.fixtureRefs && S.fixtureRefs.flagged) || null;
+    const accFile = acc && (acc.fixture_file || acc.file) ? (acc.fixture_file || acc.file) : 'no fixture';
+    const flgFile = flg && (flg.fixture_file || flg.file) ? (flg.fixture_file || flg.file) : 'no fixture';
+    const ratioTxt = (val, base) => (isNum(val) && isNum(base) && base > 0 ? `${(val / base).toFixed(2)}× accepted` : '—');
     const dvLuma = dv && isNum(dv.luma_std) ? dv.luma_std : null;
     const dvDiff = dv && isNum(dv.frame_diff_mean) ? dv.frame_diff_mean : null;
     const dvDupPct = dv && isNum(dv.near_dup_pct) ? dv.near_dup_pct : null;
+    const thresh = dv && isNum(dv.near_dup_thresh) ? dv.near_dup_thresh : 0.15;
+
+    const bandBannerHtml = dv && dv.band ? `
+      <div class="gate-banner tone-${esc(dv.band.tone)}" style="margin-bottom:10px">
+        <div class="gate-banner-left">
+          <span class="badge-st badge-${esc(dv.band.tone)}">${esc(dv.band.label)}</span>
+          <div class="gate-banner-copy">
+            <b>${esc(dv.band.summary)}</b>
+            <span>Source: ${esc(dv.source_kind === 'post_vp8_dump' ? 'Auto-pulled dump.bin (post-VP8 roundtrip)' : 'Delivered video file')} · Threshold YDIF &lt; ${thresh}</span>
+          </div>
+        </div>
+      </div>
+    ` : '';
 
     const videoMetricsHtml = dv ? `
+      ${bandBannerHtml}
       <div class="bundle-video-metrics">
         <div class="bvm-card">
           <span class="bvm-lbl">Luma Std (per-frame Y)</span>
           <b class="bvm-val num">${dvLuma !== null ? dvLuma.toFixed(3) : '—'}</b>
-          <span class="bvm-ref num">Sensor ref: ${refLuma.toFixed(3)} (${ratioTxt(dvLuma, refLuma)})</span>
-          <span class="bvm-cmp num">Pass 1.375 · Flag 0.148</span>
+          <span class="bvm-ref num">${acc && isNum(acc.luma_std) ? `Accepted [${esc(accFile)}]: ${acc.luma_std.toFixed(3)} (${ratioTxt(dvLuma, acc.luma_std)})` : 'Accepted fixture: —'}</span>
+          <span class="bvm-cmp num">${flg && isNum(flg.luma_std) ? `Flagged [${esc(flgFile)}]: ${flg.luma_std.toFixed(3)}` : 'Flagged fixture: —'}</span>
         </div>
         <div class="bvm-card">
-          <span class="bvm-lbl">Frame-Diff Mean (MAD)</span>
+          <span class="bvm-lbl">Frame-Diff Mean (YDIF)</span>
           <b class="bvm-val num">${dvDiff !== null ? dvDiff.toFixed(3) : '—'}</b>
-          <span class="bvm-ref num">Sensor ref: ${refDiff.toFixed(3)} (${ratioTxt(dvDiff, refDiff)})</span>
-          <span class="bvm-cmp num">Pass 1.833 · Flag 0.528</span>
+          <span class="bvm-ref num">${acc && isNum(acc.frame_diff_mean) ? `Accepted [${esc(accFile)}]: ${acc.frame_diff_mean.toFixed(3)} (${ratioTxt(dvDiff, acc.frame_diff_mean)})` : 'Accepted fixture: —'}</span>
+          <span class="bvm-cmp num">${flg && isNum(flg.frame_diff_mean) ? `Flagged [${esc(flgFile)}]: ${flg.frame_diff_mean.toFixed(3)}` : 'Flagged fixture: —'}</span>
         </div>
         <div class="bvm-card">
-          <span class="bvm-lbl">Near-Duplicate Fraction</span>
-          <b class="bvm-val num">${esc(dv.near_dup_text || (dvDupPct !== null ? dvDupPct.toFixed(1) + '%' : '—'))}</b>
-          <span class="bvm-ref num">Sensor ref: ${refDup.toFixed(1)}% (${dvDupPct !== null ? `Δ ${(dvDupPct - refDup >= 0 ? '+' : '')}${(dvDupPct - refDup).toFixed(1)}%` : '—'})</span>
-          <span class="bvm-cmp num">Pass 1.0% (3/292) · Flag 8.4% (13/155)</span>
+          <span class="bvm-lbl">Near-Duplicates (YDIF &lt; ${thresh})</span>
+          <b class="bvm-val num">${esc(dv.near_dup_text || (dvDupPct !== null ? dvDupPct.toFixed(2) + '%' : '—'))}</b>
+          <span class="bvm-ref num">${acc && acc.near_dup_text ? `Accepted [${esc(accFile)}]: ${esc(acc.near_dup_text)}` : 'Accepted fixture: —'}</span>
+          <span class="bvm-cmp num">${flg && flg.near_dup_text ? `Flagged [${esc(flgFile)}]: ${esc(flg.near_dup_text)}` : 'Flagged fixture: —'}</span>
         </div>
       </div>
+      ${dv.recommendation ? `<div style="margin-top:10px">${renderPhysicsRecHtml(dv.recommendation)}</div>` : ''}
     ` : `
       <div class="pdf-empty-drop" id="ora_bundle_drop" tabindex="0" role="button">
         <div class="pdf-empty-left">
           <span class="dz-ico" data-icon="upload" data-size="18"></span>
           <div>
             <b>Drop Backend Bundle (LivenessVideo, Portrait, SelfiePhoto, PDF)</b>
-            <span>Computes luma std, frame-diff mean, and near-duplicate fraction on the delivered video beside the sensor reference.</span>
+            <span>Computes luma std, frame-diff mean, and near-duplicate fraction (YDIF &lt; 0.15) beside your stored fixture references.</span>
           </div>
         </div>
         <button class="btn btn-sm btn-primary" id="btn_ora_bundle_pick" type="button">
@@ -1442,7 +1624,7 @@
     if (!data) return;
     const st = data.stats || {};
     const agg = data.aggregates || { pass: {}, fail: {} };
-    const anc = data.anchors || { sensor: {}, passed_vp8: {}, flagged_vp8: {} };
+    const anc = data.anchors || { definition: {}, accepted: null, flagged: null };
     const runs = Array.isArray(data.runs) ? data.runs : [];
     const attempts = Array.isArray(data.pdf_attempts) ? data.pdf_attempts : [];
 
@@ -1479,43 +1661,75 @@
       </div>
     `;
 
+    const acc = anc.accepted || (S.fixtureRefs && S.fixtureRefs.accepted) || null;
+    const flg = anc.flagged || (S.fixtureRefs && S.fixtureRefs.flagged) || null;
+    const def = anc.definition || { near_dup_thresh: 0.15, luma_plane: 'yuv420p native Y' };
+    const accFile = acc ? (acc.fixture_file || acc.file || 'accepted_fixture') : 'none';
+    const flgFile = flg ? (flg.fixture_file || flg.file || 'flagged_fixture') : 'none';
+
+    const fixBar = $('pf_fixture_bar');
+    if (fixBar) {
+      fixBar.innerHTML = `
+        <div class="fixture-bar-items">
+          <span class="fixture-chip acc num">
+            <span style="color:var(--ok)">●</span>
+            <span>Accepted Ref</span>
+            <b>${esc(accFile)}</b>
+            <span>${acc && isNum(acc.luma_std) && isNum(acc.frame_diff_mean) ? `(${esc(acc.codec || 'video')} · ${Number(acc.frame_count) || 0}f): std ${acc.luma_std.toFixed(3)} · diff ${acc.frame_diff_mean.toFixed(3)} · dup ${esc(acc.near_dup_text || '—')}` : 'unavailable'}</span>
+          </span>
+          <span class="fixture-chip flg num">
+            <span style="color:var(--bad)">●</span>
+            <span>Flagged Ref</span>
+            <b>${esc(flgFile)}</b>
+            <span>${flg && isNum(flg.luma_std) && isNum(flg.frame_diff_mean) ? `(${esc(flg.codec || 'video')} · ${Number(flg.frame_count) || 0}f): std ${flg.luma_std.toFixed(3)} · diff ${flg.frame_diff_mean.toFixed(3)} · dup ${esc(flg.near_dup_text || '—')}` : 'unavailable'}</span>
+          </span>
+        </div>
+        <span class="fixture-def num">One definition: ${esc(def.luma_plane)} · near_dup = YDIF &lt; ${def.near_dup_thresh}</span>
+      `;
+    }
+
     const eligibleRuns = runs.filter((r) => !r.excluded_from_capture_stats && (r.outcome === 'PASS' || r.outcome === 'FAIL'));
-    const buildMetricCard = ({ title, unit, key, digits, sensorVal, passAnchor, failAnchor, passAgg, failAgg, maxScale }) => {
-      const vals = [sensorVal, passAnchor, failAnchor, passAgg, failAgg]
+    const buildMetricCard = ({ title, unit, key, digits, accVal, flgVal, passAgg, failAgg, maxScale }) => {
+      const vals = [accVal, flgVal, passAgg, failAgg]
         .concat(eligibleRuns.map((r) => r[key]))
-        .filter((v) => typeof v === 'number' && !Number.isNaN(v));
-      const hi = Math.max(maxScale || 1, ...vals) * 1.12;
+        .filter((v) => isNum(v));
+      const hi = Math.max(maxScale || 1, ...(vals.length ? vals : [1])) * 1.12;
       const pct = (v) => Math.max(3, Math.min(97, (v / hi) * 100));
 
       const dotsHtml = eligibleRuns
-        .filter((r) => typeof r[key] === 'number' && !Number.isNaN(r[key]))
+        .filter((r) => isNum(r[key]))
         .map((r) => `<span class="pf-track-dot ${r.outcome === 'PASS' ? 'pass' : 'fail'}" style="left:${pct(r[key]).toFixed(1)}%" title="${esc(r.label)} (${r.outcome}): ${r[key].toFixed(digits)}${unit}"></span>`)
         .join('');
 
-      const dispPass = typeof passAgg === 'number' ? `${passAgg.toFixed(digits)}${unit}` : `${passAnchor.toFixed(digits)}${unit}*`;
-      const dispFail = typeof failAgg === 'number' ? `${failAgg.toFixed(digits)}${unit}` : `${failAnchor.toFixed(digits)}${unit}*`;
-      const dispRef = `${sensorVal.toFixed(digits)}${unit}`;
+      const dispPass = isNum(passAgg)
+        ? `${passAgg.toFixed(digits)}${unit}`
+        : (isNum(accVal) ? `${accVal.toFixed(digits)}${unit}*` : '—');
+      const dispFail = isNum(failAgg)
+        ? `${failAgg.toFixed(digits)}${unit}`
+        : (isNum(flgVal) ? `${flgVal.toFixed(digits)}${unit}*` : '—');
+      const dispAcc = isNum(accVal) ? `${accVal.toFixed(digits)}${unit}` : '—';
+      const dispFlg = isNum(flgVal) ? `${flgVal.toFixed(digits)}${unit}` : '—';
 
       return `
         <article class="pf-metric-card">
           <div class="pf-mc-head">
             <h3>${esc(title)}</h3>
-            <span class="pf-mc-unit num">${typeof passAgg === 'number' || typeof failAgg === 'number' ? 'Measured runs' : '*Benchmark anchor'}</span>
+            <span class="pf-mc-unit num">${isNum(passAgg) || isNum(failAgg) ? 'Measured runs' : '*From stored fixture'}</span>
           </div>
           <div class="pf-mc-cols">
             <div class="pf-mc-col c-pass"><span>PASS</span><b class="num">${dispPass}</b></div>
             <div class="pf-mc-col c-fail"><span>FAIL</span><b class="num">${dispFail}</b></div>
-            <div class="pf-mc-col c-ref"><span>Sensor Ref</span><b class="num">${dispRef}</b></div>
+            <div class="pf-mc-col c-ref"><span>Accepted Ref</span><b class="num">${dispAcc}</b></div>
           </div>
-          <div class="pf-track-wrap" title="Gold line = Sensor Ref · Hollow rings = Observed VP8 anchors · Solid dots = Saved runs">
-            <span class="pf-track-line" style="left:${pct(sensorVal).toFixed(1)}%" title="Sensor Ref: ${dispRef}"></span>
-            <span class="pf-track-dot anchor-pass" style="left:${pct(passAnchor).toFixed(1)}%" title="Passed VP8 benchmark: ${passAnchor.toFixed(digits)}${unit}"></span>
-            <span class="pf-track-dot anchor-fail" style="left:${pct(failAnchor).toFixed(1)}%" title="Flagged VP8 benchmark: ${failAnchor.toFixed(digits)}${unit}"></span>
+          <div class="pf-track-wrap" title="Gold line = Accepted fixture (${esc(accFile)}) · Hollow red ring = Flagged fixture (${esc(flgFile)}) · Solid dots = Saved runs">
+            ${isNum(accVal) ? `<span class="pf-track-line" style="left:${pct(accVal).toFixed(1)}%" title="Accepted [${esc(accFile)}]: ${dispAcc}"></span>` : ''}
+            ${isNum(accVal) ? `<span class="pf-track-dot anchor-pass" style="left:${pct(accVal).toFixed(1)}%" title="Accepted [${esc(accFile)}]: ${dispAcc}"></span>` : ''}
+            ${isNum(flgVal) ? `<span class="pf-track-dot anchor-fail" style="left:${pct(flgVal).toFixed(1)}%" title="Flagged [${esc(flgFile)}]: ${dispFlg}"></span>` : ''}
             ${dotsHtml}
           </div>
           <div class="pf-mc-foot num">
-            <span>Pass ref: ${passAnchor.toFixed(digits)}${unit}</span>
-            <span>Flag ref: ${failAnchor.toFixed(digits)}${unit}</span>
+            <span title="${esc(accFile)}">Acc [${esc(accFile)}]: ${dispAcc}</span>
+            <span title="${esc(flgFile)}">Flg [${esc(flgFile)}]: ${dispFlg}</span>
           </div>
         </article>
       `;
@@ -1527,33 +1741,30 @@
         unit: '',
         key: 'luma_std',
         digits: 3,
-        sensorVal: anc.sensor.luma_std ?? 1.375,
-        passAnchor: anc.passed_vp8.luma_std ?? 1.375,
-        failAnchor: anc.flagged_vp8.luma_std ?? 0.148,
+        accVal: acc ? acc.luma_std : null,
+        flgVal: flg ? flg.luma_std : null,
         passAgg: agg.pass.luma_std,
         failAgg: agg.fail.luma_std,
         maxScale: 2.0,
       }),
       buildMetricCard({
-        title: 'Frame-Diff Mean (MAD)',
+        title: 'Frame-Diff Mean (YDIF)',
         unit: '',
         key: 'frame_diff_mean',
         digits: 3,
-        sensorVal: anc.sensor.frame_diff_mean ?? 1.658,
-        passAnchor: anc.passed_vp8.frame_diff_mean ?? 1.833,
-        failAnchor: anc.flagged_vp8.frame_diff_mean ?? 0.528,
+        accVal: acc ? acc.frame_diff_mean : null,
+        flgVal: flg ? flg.frame_diff_mean : null,
         passAgg: agg.pass.frame_diff_mean,
         failAgg: agg.fail.frame_diff_mean,
         maxScale: 2.5,
       }),
       buildMetricCard({
-        title: 'Near-Duplicate Fraction',
+        title: `Near-Duplicates (YDIF < ${def.near_dup_thresh})`,
         unit: '%',
         key: 'near_dup_pct',
-        digits: 1,
-        sensorVal: anc.sensor.near_dup_pct ?? 0.0,
-        passAnchor: anc.passed_vp8.near_dup_pct ?? 1.0,
-        failAnchor: anc.flagged_vp8.near_dup_pct ?? 8.4,
+        digits: 2,
+        accVal: acc ? acc.near_dup_pct : null,
+        flgVal: flg ? flg.near_dup_pct : null,
         passAgg: agg.pass.near_dup_pct,
         failAgg: agg.fail.near_dup_pct,
         maxScale: 12.0,
@@ -1926,6 +2137,17 @@
     $('s_bitrate').value = S.settings.vp8Bitrate || '936k';
     $('s_size').value = S.settings.size || '480x640';
     $('s_export_dir').value = S.settings.exportDir || '';
+    if ($('s_fix_accepted')) $('s_fix_accepted').value = S.settings.acceptedFixturePath || '';
+    if ($('s_fix_flagged')) $('s_fix_flagged').value = S.settings.flaggedFixturePath || '';
+    const fixSum = $('modal_fixture_summary');
+    if (fixSum && S.fixtureRefs) {
+      const a = S.fixtureRefs.accepted;
+      const f = S.fixtureRefs.flagged;
+      fixSum.textContent = [
+        a && isNum(a.luma_std) && isNum(a.frame_diff_mean) ? `Accepted [${a.fixture_file}]: ${a.luma_std.toFixed(3)} / ${a.frame_diff_mean.toFixed(3)} / ${a.near_dup_text || '—'}` : 'Accepted: missing',
+        f && isNum(f.luma_std) && isNum(f.frame_diff_mean) ? `Flagged [${f.fixture_file}]: ${f.luma_std.toFixed(3)} / ${f.frame_diff_mean.toFixed(3)} / ${f.near_dup_text || '—'}` : 'Flagged: missing',
+      ].join('  |  ');
+    }
     $('modal_test_result').textContent = '';
     $('modal_test_result').className = 'test-result';
     $('settings_scrim').hidden = false;
@@ -1947,12 +2169,17 @@
       vp8Bitrate: prof === 'legacy' ? '1000k' : '936k',
       size: $('s_size').value,
       exportDir: $('s_export_dir').value.trim(),
+      acceptedFixturePath: $('s_fix_accepted') ? $('s_fix_accepted').value.trim() : '',
+      flaggedFixturePath: $('s_fix_flagged') ? $('s_fix_flagged').value.trim() : '',
     };
     S.settings = await api.saveSettings(next);
+    S.fixtureRefs = await api.getFixtureRefs().catch(() => S.fixtureRefs);
     setVp8Profile(S.settings.vp8Profile === 'legacy' ? 'legacy' : 'ingest');
     closeSettings();
     const st = await api.proxyStatus();
     renderProxyUI(st);
+    if (S.clipGateScore) renderClipGate(S.clipGateScore);
+    if (S.view === 'passfail') loadPassFailView();
     toast('Settings saved', { tone: 'ok' });
     if (S.settings.ip) {
       await probePhone({ quiet: false });
@@ -2208,6 +2435,34 @@
       attachVendorPdfFlow(S.currentA && S.currentA.label);
     };
 
+    // Pre-Run Clip Gate & Auto-dump switch
+    if ($('btn_gate_pick_clip')) $('btn_gate_pick_clip').onclick = () => scoreLocalClipFlow();
+    if ($('btn_gate_score_device')) $('btn_gate_score_device').onclick = () => scoreDeviceClipFlow();
+    if ($('f_arm_dump')) {
+      $('f_arm_dump').onchange = (e) => { S.armDumpUserChoice = !!e.target.checked; };
+    }
+    bindClipGateDrop();
+
+    // Fixture path pickers in Settings modal
+    if ($('btn_browse_fix_accepted')) {
+      $('btn_browse_fix_accepted').onclick = async () => {
+        const picked = await api.pickFile({
+          title: 'Select Accepted VP8 Fixture Video',
+          filters: [{ name: 'Video Files', extensions: ['webm', 'mp4', 'mov', 'mkv'] }, { name: 'All Files', extensions: ['*'] }],
+        });
+        if (picked && picked.path) $('s_fix_accepted').value = picked.path;
+      };
+    }
+    if ($('btn_browse_fix_flagged')) {
+      $('btn_browse_fix_flagged').onclick = async () => {
+        const picked = await api.pickFile({
+          title: 'Select Flagged H.264 Fixture Video',
+          filters: [{ name: 'Video Files', extensions: ['mp4', 'webm', 'mov', 'mkv'] }, { name: 'All Files', extensions: ['*'] }],
+        });
+        if (picked && picked.path) $('s_fix_flagged').value = picked.path;
+      };
+    }
+
     // Pass vs Fail view controls
     $('btn_pf_refresh').onclick = () => loadPassFailView();
     $('pf_show_excluded').onchange = (e) => {
@@ -2345,6 +2600,7 @@
     renderOracle,
     refreshRuns,
     toggleCapture,
+    scoreClipDirect: scoreLocalClipFlow,
     renderUpdateState,
     renderTesterUI,
     setSettingsAndProbe: async (next) => {
@@ -2360,6 +2616,7 @@
     const meta = await api.getMeta();
     S.meta = meta;
     S.settings = meta.settings || S.settings;
+    S.fixtureRefs = meta.fixtureRefs || null;
     setVp8Profile(S.settings.vp8Profile === 'legacy' ? 'legacy' : 'ingest');
 
     if (meta.platform === 'darwin') {
