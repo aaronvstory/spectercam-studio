@@ -7,6 +7,15 @@ let allRuns = [];
 
 function $(id) { return document.getElementById(id); }
 
+function escHtml(v) {
+  return String(v === null || v === undefined ? '' : v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function toast(msg) {
   const el = $('toast');
   el.textContent = msg;
@@ -256,7 +265,7 @@ function renderOracleView(rA, rB) {
     ['Pre HF HP_E', fmtV(cA.sensor_pre_hf_hp, 2), fmtV(cA.ours_pre_hf_hp, 2), fmtV(cB.ours_pre_hf_hp, 2)],
     ['Verdict', 'control', (rA && rA.manifest && rA.manifest.verdict) || '-', (rB && rB.manifest && rB.manifest.verdict) || '-'],
   ];
-  $('ora_cmp_body').innerHTML = rows.map(x => `<tr><td><b>${x[0]}</b></td><td class="m">${x[1]}</td><td class="m">${x[2]}</td><td class="m">${x[3]}</td></tr>`).join('');
+  $('ora_cmp_body').innerHTML = rows.map(x => `<tr><td><b>${escHtml(x[0])}</b></td><td class="m">${escHtml(x[1])}</td><td class="m">${escHtml(x[2])}</td><td class="m">${escHtml(x[3])}</td></tr>`).join('');
 
   const h = rA && rA.har;
   if (h) {
@@ -270,7 +279,7 @@ function renderOracleView(rA, rB) {
       ? `${h.detect_summary.total_frames} frames (${h.detect_summary.first_t_s}s .. ${h.detect_summary.last_t_s}s)\n` + tr.map(t => `+${Number(t.t_s).toFixed(2)}s  ${t.mask}`).join('\n')
       : `${h.ws_frame_count} WS frames parsed (0 detect transitions)`;
     $('ora_req_body').innerHTML = (h.requests || []).slice(0, 100).map(rq =>
-      `<tr><td class="m">+${Number(rq.t_s).toFixed(2)}</td><td class="m">${rq.status}</td><td class="m">${rq.method}</td><td class="m">${rq.path}</td><td class="m">${rq.time_ms}</td></tr>`
+      `<tr><td class="m">+${Number(rq.t_s).toFixed(2)}</td><td class="m">${escHtml(rq.status)}</td><td class="m">${escHtml(rq.method)}</td><td class="m">${escHtml(rq.path)}</td><td class="m">${escHtml(rq.time_ms)}</td></tr>`
     ).join('');
   } else {
     $('ora_sdp').textContent = 'No HAR attached to this run.';
@@ -317,18 +326,18 @@ async function refreshManifest() {
     tr.style.cursor = 'pointer';
     const vc = row.verdict === 'PASS' || row.verdict === 'control' ? 'p-ok' : (row.verdict === 'FAIL' ? 'p-bad' : 'p-dim');
     tr.innerHTML = `
-      <td class="m">${row.timestamp || ''}</td>
-      <td class="m"><b>${row.label || ''}</b></td>
-      <td class="m">${row.build_ver || '-'} / ${row.engine_text_sha8 || '-'}</td>
-      <td class="m">${row.poolguard}/${row.coltag}/${row.lowlat}/${row.grain}/${row.mirror}</td>
-      <td class="m">${row.clip_sha8 || '-'}</td>
-      <td class="m">${row.pre_b3_int || '-'}</td>
-      <td class="m">${row.post_b3_int || '-'} (${row.post_b3_ratio || '-'})</td>
-      <td class="m">${row.post_8x8_db || '-'}</td>
-      <td class="m">${row.pre_hf_lap || '-'}</td>
-      <td><span class="pill ${vc}">${row.verdict || '-'}</span></td>
-      <td class="m">${row.mask_present || '-'}</td>
-      <td class="wrap">${row.notes || ''}</td>`;
+      <td class="m">${escHtml(row.timestamp || '')}</td>
+      <td class="m"><b>${escHtml(row.label || '')}</b></td>
+      <td class="m">${escHtml(row.build_ver || '-')} / ${escHtml(row.engine_text_sha8 || '-')}</td>
+      <td class="m">${escHtml(row.poolguard)}/${escHtml(row.coltag)}/${escHtml(row.lowlat)}/${escHtml(row.grain)}/${escHtml(row.mirror)}</td>
+      <td class="m">${escHtml(row.clip_sha8 || '-')}</td>
+      <td class="m">${escHtml(row.pre_b3_int || '-')}</td>
+      <td class="m">${escHtml(row.post_b3_int || '-')} (${escHtml(row.post_b3_ratio || '-')})</td>
+      <td class="m">${escHtml(row.post_8x8_db || '-')}</td>
+      <td class="m">${escHtml(row.pre_hf_lap || '-')}</td>
+      <td><span class="pill ${vc}">${escHtml(row.verdict || '-')}</span></td>
+      <td class="m">${escHtml(row.mask_present || '-')}</td>
+      <td class="wrap">${escHtml(row.notes || '')}</td>`;
     tr.onclick = () => {
       document.querySelector('[data-tab="oracle"]').click();
       selA.value = row.label;

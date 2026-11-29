@@ -74,6 +74,8 @@ function createWindow() {
     minWidth: 940,
     minHeight: 640,
     backgroundColor: '#0b0c10',
+    autoHideMenuBar: !isMac,
+    icon: !isMac ? path.join(__dirname, '..', 'assets', 'icon.png') : undefined,
     titleBarStyle: isMac ? 'hiddenInset' : 'default',
     trafficLightPosition: isMac ? { x: 14, y: 14 } : undefined,
     webPreferences: {
@@ -86,7 +88,20 @@ function createWindow() {
   mainWin.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
 
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWin) {
+      if (mainWin.isMinimized()) mainWin.restore();
+      mainWin.focus();
+    }
+  });
+}
+
 app.whenReady().then(() => {
+  if (!gotLock) return;
   const userData = app.getPath('userData');
   settingsPath = path.join(userData, 'settings.json');
   const runsDir = path.join(userData, 'runs');

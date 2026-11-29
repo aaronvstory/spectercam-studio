@@ -66,6 +66,52 @@ function machoTextSha256(buf) {
   return crypto.createHash('sha256').update(slice).digest('hex');
 }
 
+function parseTarget(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { user: 'root', host: '', port: null, error: 'Empty target' };
+
+  let user = 'root';
+  let rest = s;
+  const atIdx = rest.lastIndexOf('@');
+  if (atIdx >= 0) {
+    const u = rest.slice(0, atIdx).trim();
+    if (!u || /\s/.test(u)) return { user: 'root', host: '', port: null, error: `Invalid SSH user in target: ${s}` };
+    user = u;
+    rest = rest.slice(atIdx + 1).trim();
+  }
+  if (!rest || /\s/.test(rest)) return { user, host: '', port: null, error: `Invalid SSH host in target: ${s}` };
+
+  // Bracketed IPv6: [::1] or [::1]:2222
+  if (rest.startsWith('[')) {
+    const m = /^\[([^\]]+)\](?::(.*))?$/.exec(rest);
+    if (!m || !m[1]) return { user, host: '', port: null, error: `Malformed bracketed host: ${s}` };
+    if (m[2] === undefined) return { user, host: m[1], port: null, error: null };
+    if (!/^\d+$/.test(m[2])) return { user, host: '', port: null, error: `Invalid port in target: ${s}` };
+    const n = Number(m[2]);
+    if (n < 1 || n > 65535) return { user, host: '', port: null, error: `Port out of range (1-65535): ${m[2]}` };
+    return { user, host: m[1], port: String(n), error: null };
+  }
+
+  const firstColon = rest.indexOf(':');
+  const lastColon = rest.lastIndexOf(':');
+  // Bare IPv6 (multiple colons, no port)
+  if (firstColon !== lastColon) {
+    return { user, host: rest, port: null, error: null };
+  }
+  // Single colon: host:port
+  if (firstColon >= 0) {
+    const host = rest.slice(0, firstColon);
+    const portStr = rest.slice(firstColon + 1);
+    if (!host) return { user, host: '', port: null, error: `Missing host in target: ${s}` };
+    if (!/^\d+$/.test(portStr)) return { user, host: '', port: null, error: `Invalid port in target: ${s}` };
+    const n = Number(portStr);
+    if (n < 1 || n > 65535) return { user, host: '', port: null, error: `Port out of range (1-65535): ${portStr}` };
+    return { user, host, port: String(n), error: null };
+  }
+
+  return { user, host: rest, port: null, error: null };
+}
+
 function sshArgs(ip, keyPath, extra = []) {
   const args = ['-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new'];
   const k = expandHome(keyPath);
@@ -75,11 +121,29 @@ function sshArgs(ip, keyPath, extra = []) {
   return [...args, ...extra];
 }
 
+function buildSshArgs(ip, keyPath, remoteCmd) {
+  const parsed = parseTarget(ip);
+  if (parsed.error || !parsed.host) return { args: null, error: parsed.error || 'Empty target' };
+  const extra = parsed.port ? ['-p', parsed.port] : [];
+  return { args: [...sshArgs(parsed.host, keyPath, extra), `${parsed.user}@${parsed.host}`, remoteCmd], error: null };
+}
+
+function buildScpArgs(ip, keyPath, remotePath, localPath) {
+  const parsed = parseTarget(ip);
+  if (parsed.error || !parsed.host) return { args: null, error: parsed.error || 'Empty target' };
+  const extra = parsed.port ? ['-P', parsed.port] : [];
+  const scpHost = parsed.host.includes(':') ? `[${parsed.host}]` : parsed.host;
+  return { args: [...sshArgs(parsed.host, keyPath, extra), `${parsed.user}@${scpHost}:${remotePath}`, localPath], error: null };
+}
+
 function sshExec(ip, keyPath, remoteCmd, timeoutMs = 15000) {
+  const built = buildSshArgs(ip, keyPath, remoteCmd);
+  if (built.error) return { rc: -1, stdout: '', stderr: '', error: built.error };
   const bin = process.platform === 'win32' ? 'ssh.exe' : 'ssh';
-  const r = spawnSync(bin, [...sshArgs(ip, keyPath), `root@${ip}`, remoteCmd], {
+  const r = spawnSync(bin, built.args, {
     encoding: 'utf8',
     timeout: timeoutMs,
+    windowsHide: true,
   });
   return {
     rc: r.status === null ? -1 : r.status,
@@ -90,10 +154,13 @@ function sshExec(ip, keyPath, remoteCmd, timeoutMs = 15000) {
 }
 
 function scpPull(ip, keyPath, remotePath, localPath, timeoutMs = 25000) {
+  const built = buildScpArgs(ip, keyPath, remotePath, localPath);
+  if (built.error) return { rc: -1, stderr: '', error: built.error };
   const bin = process.platform === 'win32' ? 'scp.exe' : 'scp';
-  const r = spawnSync(bin, [...sshArgs(ip, keyPath), `root@${ip}:${remotePath}`, localPath], {
+  const r = spawnSync(bin, built.args, {
     encoding: 'utf8',
     timeout: timeoutMs,
+    windowsHide: true,
   });
   return {
     rc: r.status === null ? -1 : r.status,
@@ -171,6 +238,9 @@ function armDump(ip, keyPath, frames = 60) {
 
 module.exports = {
   machoTextSha256,
+  parseTarget,
+  buildSshArgs,
+  buildScpArgs,
   probeDevice,
   armDump,
   scpPull,
