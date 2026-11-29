@@ -3,7 +3,47 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawnSync, execFile } = require('child_process');
+
+const IPHONE_MODELS = {
+  'iPhone10,1': 'iPhone 8',
+  'iPhone10,2': 'iPhone 8 Plus',
+  'iPhone10,3': 'iPhone X',
+  'iPhone10,4': 'iPhone 8',
+  'iPhone10,5': 'iPhone 8 Plus',
+  'iPhone10,6': 'iPhone X',
+  'iPhone11,2': 'iPhone XS',
+  'iPhone11,4': 'iPhone XS Max',
+  'iPhone11,6': 'iPhone XS Max',
+  'iPhone11,8': 'iPhone XR',
+  'iPhone12,1': 'iPhone 11',
+  'iPhone12,3': 'iPhone 11 Pro',
+  'iPhone12,5': 'iPhone 11 Pro Max',
+  'iPhone12,8': 'iPhone SE (2nd gen)',
+  'iPhone13,1': 'iPhone 12 mini',
+  'iPhone13,2': 'iPhone 12',
+  'iPhone13,3': 'iPhone 12 Pro',
+  'iPhone13,4': 'iPhone 12 Pro Max',
+  'iPhone14,2': 'iPhone 13 Pro',
+  'iPhone14,3': 'iPhone 13 Pro Max',
+  'iPhone14,4': 'iPhone 13 mini',
+  'iPhone14,5': 'iPhone 13',
+  'iPhone14,6': 'iPhone SE (3rd gen)',
+  'iPhone14,7': 'iPhone 14',
+  'iPhone14,8': 'iPhone 14 Plus',
+  'iPhone15,2': 'iPhone 14 Pro',
+  'iPhone15,3': 'iPhone 14 Pro Max',
+  'iPhone15,4': 'iPhone 15',
+  'iPhone15,5': 'iPhone 15 Plus',
+  'iPhone16,1': 'iPhone 15 Pro',
+  'iPhone16,2': 'iPhone 15 Pro Max',
+};
+
+function friendlyModel(hwMachine) {
+  const m = String(hwMachine || '').trim();
+  if (!m) return 'iPhone';
+  return IPHONE_MODELS[m] || m;
+}
 
 function expandHome(p) {
   if (!p) return p;
@@ -66,8 +106,55 @@ function machoTextSha256(buf) {
   return crypto.createHash('sha256').update(slice).digest('hex');
 }
 
+function parseTarget(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { user: 'root', host: '', port: null, error: 'Empty target' };
+
+  let user = 'root';
+  let rest = s;
+  const atIdx = rest.lastIndexOf('@');
+  if (atIdx >= 0) {
+    const u = rest.slice(0, atIdx).trim();
+    if (!u || /\s/.test(u)) return { user: 'root', host: '', port: null, error: `Invalid SSH user in target: ${s}` };
+    user = u;
+    rest = rest.slice(atIdx + 1).trim();
+  }
+  if (!rest || /\s/.test(rest)) return { user, host: '', port: null, error: `Invalid SSH host in target: ${s}` };
+
+  if (rest.startsWith('[')) {
+    const m = /^\[([^\]]+)\](?::(.*))?$/.exec(rest);
+    if (!m || !m[1]) return { user, host: '', port: null, error: `Malformed bracketed host: ${s}` };
+    if (m[2] === undefined) return { user, host: m[1], port: null, error: null };
+    if (!/^\d+$/.test(m[2])) return { user, host: '', port: null, error: `Invalid port in target: ${s}` };
+    const n = Number(m[2]);
+    if (n < 1 || n > 65535) return { user, host: '', port: null, error: `Port out of range (1-65535): ${m[2]}` };
+    return { user, host: m[1], port: String(n), error: null };
+  }
+
+  const firstColon = rest.indexOf(':');
+  const lastColon = rest.lastIndexOf(':');
+  if (firstColon !== lastColon) {
+    return { user, host: rest, port: null, error: null };
+  }
+  if (firstColon >= 0) {
+    const host = rest.slice(0, firstColon);
+    const portStr = rest.slice(firstColon + 1);
+    if (!host) return { user, host: '', port: null, error: `Missing host in target: ${s}` };
+    if (!/^\d+$/.test(portStr)) return { user, host: '', port: null, error: `Invalid port in target: ${s}` };
+    const n = Number(portStr);
+    if (n < 1 || n > 65535) return { user, host: '', port: null, error: `Port out of range (1-65535): ${portStr}` };
+    return { user, host, port: String(n), error: null };
+  }
+
+  return { user, host: rest, port: null, error: null };
+}
+
 function sshArgs(ip, keyPath, extra = []) {
-  const args = ['-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new'];
+  const args = [
+    '-o', 'ConnectTimeout=8',
+    '-o', 'BatchMode=yes',
+    '-o', 'StrictHostKeyChecking=accept-new',
+  ];
   const k = expandHome(keyPath);
   if (k && fs.existsSync(k)) {
     args.push('-i', k, '-o', 'IdentitiesOnly=yes');
@@ -75,11 +162,93 @@ function sshArgs(ip, keyPath, extra = []) {
   return [...args, ...extra];
 }
 
+function buildSshArgs(ip, keyPath, remoteCmd) {
+  const parsed = parseTarget(ip);
+  if (parsed.error || !parsed.host) return { args: null, error: parsed.error || 'Empty target' };
+  const extra = parsed.port ? ['-p', parsed.port] : [];
+  return { args: [...sshArgs(parsed.host, keyPath, extra), `${parsed.user}@${parsed.host}`, remoteCmd], error: null };
+}
+
+function buildScpArgs(ip, keyPath, remotePath, localPath) {
+  const parsed = parseTarget(ip);
+  if (parsed.error || !parsed.host) return { args: null, error: parsed.error || 'Empty target' };
+  const extra = parsed.port ? ['-P', parsed.port] : [];
+  const scpHost = parsed.host.includes(':') ? `[${parsed.host}]` : parsed.host;
+  return { args: [...sshArgs(parsed.host, keyPath, extra), `${parsed.user}@${scpHost}:${remotePath}`, localPath], error: null };
+}
+
+function buildProbeCommand() {
+  return [
+    'HW=$(sysctl -n hw.machine 2>/dev/null || uname -m 2>/dev/null || echo "")',
+    'echo "HW=$HW"',
+    "VER=$(dpkg-query -W -f='${Version}\\n' com.spectercam.vcam.ios18 2>/dev/null || cat /var/jb/usr/share/specter-vcam/version 2>/dev/null || echo unknown)",
+    'echo "VER=$VER"',
+    'for k in poolguard coltag lowlat grain mirror; do V=$(cat /var/jb/tmp/.spcam_$k 2>/dev/null | head -c 4); echo "T_$k=${V:-def}"; done',
+    "CUR=$(ls -t /var/jb/tmp/spcam_media/current.* 2>/dev/null | grep -v '\\.bak' | head -1)",
+    'if [ -n "$CUR" ]; then echo "CLIP_NAME=$(basename "$CUR")"; CSHA=$(sha256sum "$CUR" 2>/dev/null | awk \'{print $1}\' || shasum -a 256 "$CUR" 2>/dev/null | awk \'{print $1}\' || echo unknown); echo "CLIP_SHA=$CSHA"; fi',
+    'PS=$(ps ax -o comm= 2>/dev/null || echo "")',
+    'echo "SVC_RTMPD=$(echo "$PS" | grep -qi rtmpd && echo up || echo down)"',
+    'echo "SVC_BUBBLE=$(echo "$PS" | grep -qiE "specter.*bubble|spcam.*bubble|SpecterCam" && echo up || echo idle)"',
+    'if [ -f /var/jb/tmp/spcam_s1_dump.bin ]; then echo "DUMP_SIZE=$(wc -c < /var/jb/tmp/spcam_s1_dump.bin 2>/dev/null | tr -d " ")"; else echo "DUMP_SIZE=0"; fi',
+  ].join('\n');
+}
+
+function parseProbeOutput(info, stdout) {
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const eq = line.indexOf('=');
+    if (eq < 0) continue;
+    const k = line.slice(0, eq), v = line.slice(eq + 1).trim();
+    if (k === 'HW') {
+      info.hw_machine = v;
+      info.device_model = friendlyModel(v);
+    } else if (k === 'VER') info.build_ver = v;
+    else if (k.startsWith('T_')) info[k.slice(2)] = v;
+    else if (k === 'CLIP_NAME') info.clip_name = v;
+    else if (k === 'CLIP_SHA') info.clip_sha8 = v !== 'unknown' ? v.slice(0, 8) : 'unknown';
+    else if (k === 'SVC_RTMPD') info.svc_rtmpd = v;
+    else if (k === 'SVC_BUBBLE') info.svc_bubble = v;
+    else if (k === 'DUMP_SIZE') info.dev_dump_bytes = Number(v) || 0;
+  }
+}
+
+function emptyProbeInfo(ip) {
+  return {
+    online: false,
+    ip: ip || '',
+    hw_machine: '',
+    device_model: 'iPhone',
+    build_ver: 'unknown',
+    engine_text_sha8: 'unknown',
+    engine_mode: 'offline',
+    poolguard: '-', coltag: '-', lowlat: '-', grain: '-', mirror: '-',
+    clip_name: 'none', clip_sha8: 'none',
+    svc_rtmpd: 'unknown',
+    svc_bubble: 'unknown',
+    dev_dump_bytes: 0,
+    has_dumper: false,
+    error: null,
+  };
+}
+
+function inspectDylibFile(info, tmpDy) {
+  if (fs.existsSync(tmpDy) && fs.statSync(tmpDy).size > 0) {
+    const buf = fs.readFileSync(tmpDy);
+    const sha = machoTextSha256(buf);
+    if (sha) info.engine_text_sha8 = sha.slice(0, 8);
+    const hasDump = buf.includes(Buffer.from('spcam_s1_dump.bin', 'ascii'));
+    info.has_dumper = hasDump;
+    info.engine_mode = hasDump ? 'DEV' : 'KEYED';
+  }
+}
+
 function sshExec(ip, keyPath, remoteCmd, timeoutMs = 15000) {
+  const built = buildSshArgs(ip, keyPath, remoteCmd);
+  if (built.error) return { rc: -1, stdout: '', stderr: '', error: built.error };
   const bin = process.platform === 'win32' ? 'ssh.exe' : 'ssh';
-  const r = spawnSync(bin, [...sshArgs(ip, keyPath), `root@${ip}`, remoteCmd], {
+  const r = spawnSync(bin, built.args, {
     encoding: 'utf8',
     timeout: timeoutMs,
+    windowsHide: true,
   });
   return {
     rc: r.status === null ? -1 : r.status,
@@ -89,11 +258,34 @@ function sshExec(ip, keyPath, remoteCmd, timeoutMs = 15000) {
   };
 }
 
+function sshExecAsync(ip, keyPath, remoteCmd, timeoutMs = 15000) {
+  const built = buildSshArgs(ip, keyPath, remoteCmd);
+  if (built.error) return Promise.resolve({ rc: -1, stdout: '', stderr: '', error: built.error });
+  const bin = process.platform === 'win32' ? 'ssh.exe' : 'ssh';
+  return new Promise((resolve) => {
+    execFile(bin, built.args, {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      windowsHide: true,
+    }, (err, stdout, stderr) => {
+      resolve({
+        rc: err ? (typeof err.code === 'number' ? err.code : -1) : 0,
+        stdout: String(stdout || '').trim(),
+        stderr: String(stderr || '').trim(),
+        error: err ? (String(stderr || '').trim() || err.message) : null,
+      });
+    });
+  });
+}
+
 function scpPull(ip, keyPath, remotePath, localPath, timeoutMs = 25000) {
+  const built = buildScpArgs(ip, keyPath, remotePath, localPath);
+  if (built.error) return { rc: -1, stderr: '', error: built.error };
   const bin = process.platform === 'win32' ? 'scp.exe' : 'scp';
-  const r = spawnSync(bin, [...sshArgs(ip, keyPath), `root@${ip}:${remotePath}`, localPath], {
+  const r = spawnSync(bin, built.args, {
     encoding: 'utf8',
     timeout: timeoutMs,
+    windowsHide: true,
   });
   return {
     rc: r.status === null ? -1 : r.status,
@@ -102,55 +294,84 @@ function scpPull(ip, keyPath, remotePath, localPath, timeoutMs = 25000) {
   };
 }
 
+function scpPullAsync(ip, keyPath, remotePath, localPath, timeoutMs = 25000) {
+  const built = buildScpArgs(ip, keyPath, remotePath, localPath);
+  if (built.error) return Promise.resolve({ rc: -1, stderr: '', error: built.error });
+  const bin = process.platform === 'win32' ? 'scp.exe' : 'scp';
+  return new Promise((resolve) => {
+    execFile(bin, built.args, {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      windowsHide: true,
+    }, (err, _stdout, stderr) => {
+      resolve({
+        rc: err ? (typeof err.code === 'number' ? err.code : -1) : 0,
+        stderr: String(stderr || '').trim(),
+        error: err ? (String(stderr || '').trim() || err.message) : null,
+      });
+    });
+  });
+}
+
+function humanizeSshError(raw, ip, keyPath) {
+  const s = String(raw || '');
+  const k = expandHome(keyPath);
+  if (keyPath && k && !fs.existsSync(k)) {
+    return `SSH key file not found at ${keyPath}. Click Browse to pick your key.`;
+  }
+  if (/permission denied/i.test(s)) {
+    return `SSH key rejected by ${ip}. Check that you selected the right SSH private key.`;
+  }
+  if (/timed out|operation timed out/i.test(s)) {
+    return `Timed out reaching ${ip}. Confirm the phone is awake and on the same Wi-Fi network.`;
+  }
+  if (/connection refused/i.test(s)) {
+    return `SSH refused on ${ip}. Make sure OpenSSH is running on the jailbroken iPhone.`;
+  }
+  if (/could not resolve|no route to host|unreachable/i.test(s)) {
+    return `Cannot reach ${ip}. Check the IP address and Wi-Fi connection.`;
+  }
+  return s || `SSH connection to ${ip} failed.`;
+}
+
 function probeDevice(ip, keyPath) {
-  const info = {
-    online: false,
-    ip,
-    build_ver: 'unknown',
-    engine_text_sha8: 'unknown',
-    engine_mode: 'offline',
-    poolguard: '-', coltag: '-', lowlat: '-', grain: '-', mirror: '-',
-    clip_name: 'none', clip_sha8: 'none',
-    has_dumper: false,
-    error: null,
-  };
+  const info = emptyProbeInfo(ip);
   if (!ip) { info.error = 'No device IP set'; return info; }
 
-  const remote = [
-    "VER=$(dpkg-query -W -f='${Version}\\n' com.spectercam.vcam.ios18 2>/dev/null || echo unknown)",
-    'echo "VER=$VER"',
-    'for k in poolguard coltag lowlat grain mirror; do V=$(cat /var/jb/tmp/.spcam_$k 2>/dev/null | head -c 4); echo "T_$k=${V:-def}"; done',
-    "CUR=$(ls -t /var/jb/tmp/spcam_media/current.* 2>/dev/null | grep -v '\\.bak' | head -1)",
-    'if [ -n "$CUR" ]; then echo "CLIP_NAME=$(basename "$CUR")"; CSHA=$(sha256sum "$CUR" 2>/dev/null | awk \'{print $1}\' || shasum -a 256 "$CUR" 2>/dev/null | awk \'{print $1}\' || echo unknown); echo "CLIP_SHA=$CSHA"; fi',
-  ].join('\n');
-
-  const res = sshExec(ip, keyPath, remote);
+  const res = sshExec(ip, keyPath, buildProbeCommand());
   if (res.rc !== 0) {
-    info.error = res.error || res.stderr || `SSH exited ${res.rc}`;
+    info.error = humanizeSshError(res.error || res.stderr || `SSH exited ${res.rc}`, ip, keyPath);
     return info;
   }
   info.online = true;
-  for (const line of res.stdout.split(/\r?\n/)) {
-    const eq = line.indexOf('=');
-    if (eq < 0) continue;
-    const k = line.slice(0, eq), v = line.slice(eq + 1).trim();
-    if (k === 'VER') info.build_ver = v;
-    else if (k.startsWith('T_')) info[k.slice(2)] = v;
-    else if (k === 'CLIP_NAME') info.clip_name = v;
-    else if (k === 'CLIP_SHA') info.clip_sha8 = v !== 'unknown' ? v.slice(0, 8) : 'unknown';
-  }
+  parseProbeOutput(info, res.stdout);
 
   const tmpDy = path.join(os.tmpdir(), `spcam_dy_${process.pid}_${Date.now()}.dylib`);
   try {
     const pull = scpPull(ip, keyPath, '/var/jb/usr/lib/TweakInject/specter_preview_swap.dylib', tmpDy);
-    if (pull.rc === 0 && fs.existsSync(tmpDy) && fs.statSync(tmpDy).size > 0) {
-      const buf = fs.readFileSync(tmpDy);
-      const sha = machoTextSha256(buf);
-      if (sha) info.engine_text_sha8 = sha.slice(0, 8);
-      const hasDump = buf.includes(Buffer.from('spcam_s1_dump.bin', 'ascii'));
-      info.has_dumper = hasDump;
-      info.engine_mode = hasDump ? 'DEV' : 'KEYED';
-    }
+    if (pull.rc === 0) inspectDylibFile(info, tmpDy);
+  } finally {
+    try { if (fs.existsSync(tmpDy)) fs.unlinkSync(tmpDy); } catch (_) {}
+  }
+  return info;
+}
+
+async function probeDeviceAsync(ip, keyPath) {
+  const info = emptyProbeInfo(ip);
+  if (!ip) { info.error = 'No device IP set'; return info; }
+
+  const res = await sshExecAsync(ip, keyPath, buildProbeCommand());
+  if (res.rc !== 0) {
+    info.error = humanizeSshError(res.error || res.stderr || `SSH exited ${res.rc}`, ip, keyPath);
+    return info;
+  }
+  info.online = true;
+  parseProbeOutput(info, res.stdout);
+
+  const tmpDy = path.join(os.tmpdir(), `spcam_dy_${process.pid}_${Date.now()}.dylib`);
+  try {
+    const pull = await scpPullAsync(ip, keyPath, '/var/jb/usr/lib/TweakInject/specter_preview_swap.dylib', tmpDy);
+    if (pull.rc === 0) inspectDylibFile(info, tmpDy);
   } finally {
     try { if (fs.existsSync(tmpDy)) fs.unlinkSync(tmpDy); } catch (_) {}
   }
@@ -162,17 +383,36 @@ function armDump(ip, keyPath, frames = 60) {
   const info = probeDevice(ip, keyPath);
   if (!info.online) return { ok: false, message: info.error || 'Device unreachable' };
   if (!info.has_dumper) {
-    return { ok: false, message: 'Phone runs KEYED ship build (.spcam_dump_s1 is DEV-only). Timer + manifest logging still work.' };
+    return { ok: false, message: 'Phone runs KEYED ship build (.spcam_dump_s1 is DEV-only). Stopwatch, HAR, and verdict logging still work.' };
   }
   const r = sshExec(ip, keyPath, `rm -f /var/jb/tmp/spcam_s1_dump.bin /var/jb/tmp/spcam_s1_dump.bin.tmp && echo ${n} > /var/jb/tmp/.spcam_dump_s1`);
   if (r.rc !== 0) return { ok: false, message: r.stderr || 'Failed to arm dump' };
-  return { ok: true, message: `Armed /var/jb/tmp/.spcam_dump_s1=${n} on ${ip}.` };
+  return { ok: true, message: `Armed ${n}-frame NV12 dump on ${info.device_model} (${ip}).` };
+}
+
+async function armDumpAsync(ip, keyPath, frames = 60) {
+  const n = Math.max(1, Math.min(180, Number(frames) || 60));
+  const info = await probeDeviceAsync(ip, keyPath);
+  if (!info.online) return { ok: false, message: info.error || 'Device unreachable' };
+  if (!info.has_dumper) {
+    return { ok: false, message: 'Phone runs KEYED ship build (.spcam_dump_s1 is DEV-only). Stopwatch, HAR, and verdict logging still work.' };
+  }
+  const r = await sshExecAsync(ip, keyPath, `rm -f /var/jb/tmp/spcam_s1_dump.bin /var/jb/tmp/spcam_s1_dump.bin.tmp && echo ${n} > /var/jb/tmp/.spcam_dump_s1`);
+  if (r.rc !== 0) return { ok: false, message: r.stderr || 'Failed to arm dump' };
+  return { ok: true, message: `Armed ${n}-frame NV12 dump on ${info.device_model} (${ip}).` };
 }
 
 module.exports = {
   machoTextSha256,
+  parseTarget,
+  buildSshArgs,
+  buildScpArgs,
+  friendlyModel,
   probeDevice,
+  probeDeviceAsync,
   armDump,
+  armDumpAsync,
   scpPull,
+  scpPullAsync,
   expandHome,
 };

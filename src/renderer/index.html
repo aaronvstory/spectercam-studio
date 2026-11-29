@@ -3,182 +3,764 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self';">
 <title>SpecterCam Studio</title>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div class="titlebar" id="titlebar">
-  <div class="tb-left">
-    <span class="tb-mark">◎</span>
-    <span class="tb-title">SpecterCam <b>Studio</b></span>
-    <span class="tb-ver" id="app_ver">v1.0.0</span>
-  </div>
-  <div class="tabs">
-    <button class="tab on" data-tab="capture">Capture Runner</button>
-    <button class="tab" data-tab="oracle">Oracle Analyzer</button>
-    <button class="tab" data-tab="ledger">Run Manifest</button>
-  </div>
-  <div class="tb-right">
-    <button class="btn sm" id="btn_open_runs">Runs Folder</button>
+<div id="app">
+  <!-- TOP BAR -->
+  <header class="topbar" id="topbar">
+    <div class="brand">
+      <span class="brand-mark" data-icon="aperture" data-size="15"></span>
+      <span class="brand-name">SpecterCam Studio</span>
+      <span class="brand-ver num" id="top_ver">v1.1.0</span>
+    </div>
+
+    <!-- Live Proxy Indicator Chip -->
+    <div class="top-chip" id="top_proxy_chip" title="Built-in local capture proxy">
+      <span class="dot ok" id="top_proxy_dot"></span>
+      <span class="num" id="top_proxy_addr">Proxy :8888</span>
+    </div>
+
+    <div class="topbar-spacer"></div>
+
+    <!-- Live Device Connection Bar -->
+    <div class="conn-cluster">
+      <button class="conn-pill" id="btn_conn_pill" type="button" title="Configure iPhone SSH connection">
+        <span class="dot" id="conn_dot"></span>
+        <span class="conn-label" id="conn_text">Not connected</span>
+        <span class="conn-badge" id="conn_mode_badge" hidden></span>
+      </button>
+      <button class="btn btn-sm" id="btn_test_conn" type="button" title="Refresh read-only iPhone telemetry">
+        <span data-icon="refresh" data-size="13"></span>
+        <span>Test Connection</span>
+      </button>
+    </div>
+
+    <!-- Persistent update CTA when available -->
+    <button class="btn btn-sm btn-primary" id="top_update_btn" type="button" hidden>
+      <span data-icon="download" data-size="13"></span>
+      <span id="top_update_text">Update</span>
+    </button>
+
+    <button class="btn btn-ghost btn-icon btn-sm" id="btn_open_settings" type="button" title="Connection &amp; Settings (⌘/Ctrl+,)" aria-label="Settings">
+      <span data-icon="settings" data-size="15"></span>
+    </button>
+  </header>
+
+  <!-- LEFT SIDEBAR -->
+  <aside class="sidebar">
+    <nav class="nav" aria-label="Workspace">
+      <button class="nav-item on" data-view="capture" type="button">
+        <span data-icon="radio" data-size="16"></span>
+        <span class="nav-lbl">Live Capture</span>
+      </button>
+      <button class="nav-item" data-view="tester" type="button">
+        <span data-icon="camera" data-size="16"></span>
+        <span class="nav-lbl">Camera Tester</span>
+        <span class="nav-count num" id="nav_tester_count" hidden>0</span>
+      </button>
+      <button class="nav-item" data-view="analyze" type="button">
+        <span data-icon="activity" data-size="16"></span>
+        <span class="nav-lbl">Oracle Analysis</span>
+      </button>
+      <button class="nav-item" data-view="runs" type="button">
+        <span data-icon="list" data-size="16"></span>
+        <span class="nav-lbl">Run History</span>
+        <span class="nav-count num" id="nav_run_count">0</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-spacer"></div>
+
+    <!-- Device telemetry summary card in sidebar -->
+    <section class="side-device" id="side_device">
+      <div class="side-device-head">
+        <span class="side-device-title">iPhone Telemetry</span>
+        <button class="link-btn" id="btn_side_setup" type="button">Configure</button>
+      </div>
+      <div class="side-device-body" id="side_device_body">
+        <p class="side-empty">No iPhone configured. Add your phone IP to pull live SpecterCam build info.</p>
+      </div>
+    </section>
+
+    <!-- Sidebar footer: Runs Folder + Auto-Updater -->
+    <footer class="sidebar-foot">
+      <button class="foot-link" id="btn_open_runs" type="button">
+        <span data-icon="folder" data-size="14"></span>
+        <span>Open Runs Folder</span>
+      </button>
+
+      <div class="updater-box" id="updater_box">
+        <div class="updater-row">
+          <span class="updater-ver num" id="side_ver">v1.1.0</span>
+          <button class="link-btn" id="btn_check_update" type="button">Check for Updates</button>
+        </div>
+        <div class="updater-msg" id="updater_msg" hidden></div>
+        <div class="updater-progress" id="updater_progress" hidden>
+          <div class="updater-bar"><div class="updater-fill" id="updater_fill"></div></div>
+          <span class="updater-pct num" id="updater_pct">0%</span>
+        </div>
+        <button class="btn btn-sm btn-primary full-w" id="btn_update_action" type="button" hidden>
+          <span data-icon="download" data-size="13"></span>
+          <span id="btn_update_action_lbl">Download Update</span>
+        </button>
+      </div>
+    </footer>
+  </aside>
+
+  <!-- MAIN CONTENT -->
+  <main class="canvas" id="canvas">
+
+    <!-- ==================== VIEW 1: LIVE CAPTURE ==================== -->
+    <section class="view on" id="view_capture">
+      <div class="page-head">
+        <div>
+          <h1>Live Capture</h1>
+          <p class="page-sub">Capture HTTPS, WebSocket detect frames, and iPhone telemetry in one click — no terminal or Safari Dev Mode needed.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-sm" id="btn_pull_snapshot" type="button" title="Refresh iPhone telemetry and pull DEV dump if present">
+            <span data-icon="phone" data-size="13"></span>
+            <span>Pull Snapshot</span>
+          </button>
+          <button class="btn btn-sm" id="btn_quick_settings" type="button">
+            <span data-icon="settings" data-size="13"></span>
+            <span>Device Settings</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- HERO 1-CLICK CAPTURE DECK -->
+      <div class="capture-deck" id="capture_deck">
+        <div class="deck-top">
+          <div class="deck-timer-group">
+            <span class="status-pill tone-idle" id="cap_state">Ready</span>
+            <div class="clock num" id="clock">00:00.0</div>
+            <div class="clock-hint" id="clock_hint">Press Start Capture right before starting your session on the iPhone.</div>
+          </div>
+          <div class="deck-actions">
+            <button class="btn btn-lg btn-primary" id="btn_capture_main" type="button">
+              <span data-icon="play" data-size="15"></span>
+              <span id="btn_capture_main_lbl">Start Capture</span>
+            </button>
+            <button class="btn btn-lg" id="btn_reset_timer" type="button" title="Reset stopwatch">
+              <span data-icon="rotate" data-size="14"></span>
+              <span>Reset</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Live Traffic Counters Strip (1px hairline divided KPI bar) -->
+        <div class="live-kpis">
+          <div class="lkpi">
+            <span class="lkpi-lbl">HTTP / HTTPS Requests</span>
+            <span class="lkpi-val num" id="stat_reqs">0</span>
+          </div>
+          <div class="lkpi">
+            <span class="lkpi-lbl">WebSocket Frames</span>
+            <span class="lkpi-val num" id="stat_ws">0</span>
+          </div>
+          <div class="lkpi">
+            <span class="lkpi-lbl">Detect Events</span>
+            <span class="lkpi-val num" id="stat_detect">0</span>
+          </div>
+          <div class="lkpi">
+            <span class="lkpi-lbl">Latest Detect Mask</span>
+            <span class="lkpi-val num lkpi-mask" id="stat_mask">—</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="capture-grid">
+        <!-- LEFT COLUMN: QR PROXY SETUP + RUN DETAILS -->
+        <div class="capture-main">
+          <!-- Built-in Proxy & iPhone QR Setup -->
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>iPhone Wi-Fi Proxy &amp; Certificate Setup</h2>
+                <p class="panel-sub">One-time iPhone setup via Safari — never modifies iOS keychain over SSH.</p>
+              </div>
+              <span class="status-pill tone-done" id="proxy_pill">Proxy Listening</span>
+            </div>
+
+            <div class="qr-setup-grid">
+              <div class="qr-frame" id="qr_box" title="Scan with iPhone Camera to install local CA certificate"></div>
+              <div class="qr-details">
+                <div class="proxy-addr-row">
+                  <div class="addr-chip">
+                    <span>Server IP</span>
+                    <b class="num" id="proxy_ip_val">—</b>
+                    <button class="btn btn-ghost btn-icon btn-xs" id="btn_copy_ip" type="button" title="Copy Server IP"><span data-icon="copy" data-size="12"></span></button>
+                  </div>
+                  <div class="addr-chip">
+                    <span>Port</span>
+                    <b class="num" id="proxy_port_val">8888</b>
+                    <button class="btn btn-ghost btn-icon btn-xs" id="btn_copy_port" type="button" title="Copy Port"><span data-icon="copy" data-size="12"></span></button>
+                  </div>
+                </div>
+
+                <div class="ca-url-bar">
+                  <span class="ca-url-lbl">Certificate URL</span>
+                  <code class="ca-url-val num" id="proxy_ca_url">http://—:8888/ca.crt</code>
+                  <button class="btn btn-ghost btn-icon btn-xs" id="btn_copy_ca" type="button" title="Copy Certificate URL"><span data-icon="copy" data-size="12"></span></button>
+                </div>
+
+                <ol class="ios-steps">
+                  <li><b>Install CA once:</b> Scan the QR code with iPhone Camera (or open the URL in Safari), tap <b>Allow</b>, then install under <b>Settings → Profile Downloaded</b> and trust in <b>General → About → Certificate Trust Settings</b>.</li>
+                  <li><b>Point Wi-Fi Proxy:</b> In <b>Settings → Wi-Fi → (i) → Configure Proxy → Manual</b>, enter the Server IP and Port above.</li>
+                </ol>
+              </div>
+            </div>
+          </div>
+
+          <!-- Run Metadata, Verdict & Optional Local Files -->
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Run Label, Verdict &amp; Optional Files</h2>
+                <p class="panel-sub">Stop &amp; Analyze automatically saves captured HAR traffic and opens Oracle Analysis.</p>
+              </div>
+            </div>
+
+            <div class="setup-row">
+              <div class="field">
+                <label class="field-lbl" for="f_label">Run Name</label>
+                <input class="inp num" type="text" id="f_label" value="run01_vcam" placeholder="e.g. run01_vcam">
+              </div>
+              <div class="field">
+                <span class="field-lbl">Quick Presets</span>
+                <div class="preset-group">
+                  <button class="seg-btn" type="button" data-preset="control_real" data-verdict="control">Control</button>
+                  <button class="seg-btn on" type="button" data-preset="run01_vcam" data-verdict="PASS">VCam 1</button>
+                  <button class="seg-btn" type="button" data-preset="run02_vcam" data-verdict="PASS">VCam 2</button>
+                  <button class="seg-btn" type="button" data-preset="run03_vcam" data-verdict="PASS">VCam 3</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="verdict-grid">
+              <div class="field">
+                <span class="field-lbl">Verdict</span>
+                <div class="verdict-pills" id="pick_verdict">
+                  <button class="vpill v-pass on" type="button" data-v="PASS">PASS</button>
+                  <button class="vpill v-fail" type="button" data-v="FAIL">FAIL</button>
+                  <button class="vpill v-abort" type="button" data-v="ABORT">ABORT</button>
+                  <button class="vpill v-retry" type="button" data-v="RETRY">RETRY</button>
+                  <button class="vpill v-ctrl" type="button" data-v="control">Control</button>
+                </div>
+              </div>
+              <div class="field">
+                <span class="field-lbl">Detect Mask</span>
+                <div class="seg-group" id="pick_mask">
+                  <button class="seg-btn" type="button" data-v="yes">Yes</button>
+                  <button class="seg-btn on" type="button" data-v="no">No</button>
+                  <button class="seg-btn" type="button" data-v="na">N/A</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="attach-row">
+              <div class="drop-mini" id="drop_bin" tabindex="0" role="button">
+                <span data-icon="upload" data-size="15"></span>
+                <div class="drop-mini-text">
+                  <b id="bin_title">Attach Local NV12 Dump (.bin)</b>
+                  <span id="bin_sub">Optional · drag file or click to browse</span>
+                </div>
+                <button class="btn btn-ghost btn-icon btn-xs" id="clear_bin" type="button" hidden title="Remove file"><span data-icon="x" data-size="12"></span></button>
+              </div>
+              <div class="drop-mini" id="drop_har" tabindex="0" role="button">
+                <span data-icon="file" data-size="15"></span>
+                <div class="drop-mini-text">
+                  <b id="har_title">Attach Existing HAR (.har)</b>
+                  <span id="har_sub">Optional fallback · live proxy captures automatically</span>
+                </div>
+                <button class="btn btn-ghost btn-icon btn-xs" id="clear_har" type="button" hidden title="Remove file"><span data-icon="x" data-size="12"></span></button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="field-lbl" for="f_notes">Run Notes</label>
+              <input class="inp" type="text" id="f_notes" placeholder="Lighting conditions, observations, or test notes...">
+            </div>
+
+            <div class="save-footer">
+              <span class="save-hint">Use Save Offline Run if logging without the live proxy capture.</span>
+              <button class="btn btn-sm" id="btn_save_run" type="button">
+                <span data-icon="save" data-size="13"></span>
+                <span id="btn_save_lbl">Save Offline Run</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- RIGHT COLUMN: LIVE IPHONE TELEMETRY + ACTIVITY LOG -->
+        <aside class="capture-aside">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>iPhone Status &amp; Snapshot</h2>
+                <p class="panel-sub">Read-only SSH check of SpecterCam build and pipeline flags.</p>
+              </div>
+              <button class="btn btn-sm" id="btn_step1_probe" type="button">
+                <span data-icon="refresh" data-size="13"></span>
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            <div class="device-status-card" id="step1_device_card"></div>
+
+            <div class="dump-strip">
+              <label class="switch-row">
+                <input class="switch" type="checkbox" id="f_arm_dump">
+                <div>
+                  <span class="switch-title">Arm 60-frame NV12 dump on Start</span>
+                  <span class="switch-sub" id="dump_strip_hint">DEV build required for on-device NV12 dumps.</span>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Session Activity</h2>
+              <button class="link-btn" id="btn_clear_log" type="button">Clear</button>
+            </div>
+            <div class="activity-list" id="activity_log"></div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 1.5: CAMERA TESTER ==================== -->
+    <section class="view" id="view_tester">
+      <div class="page-head">
+        <div>
+          <h1>Camera Tester</h1>
+          <p class="page-sub">Built-in HTTPS mobile camera tester hosted by SpecterCam Studio — scan once on iPhone to verify resolution, FPS, orientation, and framing.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-sm" id="btn_tester_open_local" type="button">
+            <span data-icon="external" data-size="13"></span>
+            <span>Open Locally</span>
+          </button>
+          <button class="btn btn-sm btn-primary" id="btn_tester_toggle" type="button">
+            <span data-icon="stop" data-size="13"></span>
+            <span id="btn_tester_toggle_lbl">Stop Server</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="tester-grid">
+        <!-- Left: QR + URLs + Features -->
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Open on iPhone Safari</h2>
+              <p class="panel-sub">Served over HTTPS with Studio's local CA so Safari grants full <code>getUserMedia</code> camera access on LAN.</p>
+            </div>
+            <span class="status-pill tone-done" id="tester_status_pill">Running</span>
+          </div>
+
+          <div class="qr-setup-grid">
+            <div class="qr-frame" id="tester_qr_box" title="Scan with iPhone Camera to open Camera Tester"></div>
+            <div class="qr-details">
+              <div class="ca-url-bar">
+                <span class="ca-url-lbl">iPhone LAN (HTTPS)</span>
+                <code class="ca-url-val num" id="tester_https_url">https://—:8443/tester</code>
+                <button class="btn btn-ghost btn-icon btn-xs" id="btn_copy_tester_https" type="button" title="Copy HTTPS URL"><span data-icon="copy" data-size="12"></span></button>
+              </div>
+              <div class="ca-url-bar">
+                <span class="ca-url-lbl">Local / iproxy</span>
+                <code class="ca-url-val num" id="tester_local_url">http://127.0.0.1:8444/tester</code>
+                <button class="btn btn-ghost btn-icon btn-xs" id="btn_copy_tester_local" type="button" title="Copy Local URL"><span data-icon="copy" data-size="12"></span></button>
+              </div>
+
+              <div class="tester-feats">
+                <div class="tfeat"><b>Front / Rear + Device Picker</b><span>Instant facingMode switching plus full enumerateDevices dropdown.</span></div>
+                <div class="tfeat"><b>Resolution &amp; FPS Presets</b><span>640×480 @ 15, 720p @ 30, 1080p @ 30, and Auto/Max with real-time measured FPS.</span></div>
+                <div class="tfeat"><b>Orientation &amp; Framing Grid</b><span>Crosshair, UP indicator, and corner markers to spot rotation or crop bugs in 1 second.</span></div>
+                <div class="tfeat"><b>Snap Frame &amp; 3s Clip Check</b><span>Verify still capture dimensions and MediaRecorder output right inside Safari.</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Live Connected Clients Telemetry -->
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Live Connected Devices</h2>
+              <p class="panel-sub">Real-time WebSocket stream from every open Camera Tester page.</p>
+            </div>
+            <span class="status-pill tone-idle" id="tester_clients_pill">0 Connected</span>
+          </div>
+
+          <div id="tester_clients_wrap" class="tester-clients">
+            <div class="tester-empty">
+              <span class="empty-ico" data-icon="camera" data-size="22"></span>
+              <b>Waiting for iPhone connection</b>
+              <p>Scan the QR code with iPhone Camera (after installing the Studio CA on Live Capture), or open the local URL via USB <code>iproxy</code>.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: ORACLE ANALYSIS ==================== -->
+    <section class="view" id="view_analyze">
+      <div class="page-head">
+        <div>
+          <h1>Oracle Analysis</h1>
+          <p class="page-sub">Compare NV12 dumps against the real iPhone 11 sensor baseline or inspect captured HTTPS &amp; WebSocket HAR sessions.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-sm" id="btn_load_sample" type="button">
+            <span data-icon="sparkles" data-size="13"></span>
+            <span>Load Sample Baseline</span>
+          </button>
+          <button class="btn btn-sm btn-primary" id="btn_browse_analyze" type="button">
+            <span data-icon="upload" data-size="13"></span>
+            <span>Open .bin or .har</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Dropzone + Saved Run Picker Bar -->
+      <div class="analyze-top">
+        <div class="oracle-dropzone" id="oracle_dropzone" tabindex="0" role="button">
+          <span class="dz-ico" data-icon="upload" data-size="18"></span>
+          <div class="dz-copy">
+            <b>Drop an NV12 dump (.bin) or HAR archive (.har) here</b>
+            <span>Runs deterministic Pre-Encode + Post-VP8 pipeline checks or inspects WebSocket detect timelines</span>
+          </div>
+        </div>
+
+        <div class="run-selectors">
+          <div class="field">
+            <label class="field-lbl" for="sel_runA">Inspect Saved Run</label>
+            <select class="inp sel" id="sel_runA"></select>
+          </div>
+          <div class="field">
+            <label class="field-lbl" for="sel_runB">Compare Against</label>
+            <select class="inp sel" id="sel_runB"></select>
+          </div>
+        </div>
+      </div>
+
+      <!-- Empty state -->
+      <div class="empty-card" id="analyze_empty" hidden>
+        <span class="empty-ico" data-icon="activity" data-size="24"></span>
+        <h3>No capture loaded yet</h3>
+        <p>Run a 1-click Live Capture, drop a <code>.bin</code> or <code>.har</code> file above, or load the bundled iPhone 11 sensor baseline.</p>
+        <div class="empty-actions">
+          <button class="btn btn-primary" id="btn_empty_sample" type="button">Load Sample Baseline</button>
+          <button class="btn" id="btn_empty_browse" type="button">Browse File...</button>
+        </div>
+      </div>
+
+      <!-- Bench / Video Pipeline Results -->
+      <div id="oracle_bench_wrap" hidden>
+        <div class="verdict-hero" id="verdict_hero">
+          <div class="vh-left">
+            <span class="vh-icon" id="vh_icon"></span>
+            <div>
+              <div class="vh-source" id="vh_source">sensor_arm0</div>
+              <h2 class="vh-title" id="vh_title">5 / 5 Checks Passed</h2>
+              <p class="vh-summary" id="vh_summary"></p>
+            </div>
+          </div>
+          <div class="vh-meta" id="vh_meta"></div>
+        </div>
+
+        <div class="metric-cards" id="metric_cards"></div>
+
+        <div class="analyze-grid">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Sensor Baseline Comparison</h2>
+                <p class="panel-sub">Normalized against the real iPhone 11 front camera (640×480 420v)</p>
+              </div>
+              <div class="chart-legend" id="chart_legend"></div>
+            </div>
+            <div class="chart-wrap">
+              <canvas id="cmp_chart" class="chart-canvas"></canvas>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Exact Metric Breakdown</h2>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Metric</th>
+                    <th class="r">iPhone 11 Sensor</th>
+                    <th class="r" id="th_runA">Current</th>
+                    <th class="r" id="th_runB">Compare</th>
+                  </tr>
+                </thead>
+                <tbody id="ora_cmp_body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- HAR Inspector Section -->
+      <div id="oracle_har_wrap" hidden>
+        <div class="panel har-panel">
+          <div class="panel-head">
+            <div>
+              <h2 id="har_panel_title">HAR Capture Analysis</h2>
+              <p class="panel-sub" id="har_panel_sub"></p>
+            </div>
+            <button class="btn btn-sm btn-primary" id="btn_export_redacted" type="button">
+              <span data-icon="shield" data-size="13"></span>
+              <span>Export Redacted HAR</span>
+            </button>
+          </div>
+
+          <div class="har-section">
+            <div class="har-sec-head">
+              <h3>WebSocket Detect Transitions</h3>
+              <span class="har-sec-meta num" id="har_detect_meta"></span>
+            </div>
+            <div class="detect-timeline" id="har_detect_bars"></div>
+          </div>
+
+          <div class="har-two-col">
+            <div class="har-subpanel">
+              <h3>getUserMedia &amp; Media Constraints</h3>
+              <div class="table-wrap">
+                <table class="data-table compact">
+                  <thead><tr><th>Constraint</th><th class="r">Value</th></tr></thead>
+                  <tbody id="har_constraints_body"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="har-subpanel">
+              <h3>SDP Video Codec Summary</h3>
+              <div id="har_sdp_summary" class="sdp-box"></div>
+            </div>
+          </div>
+
+          <div class="har-section">
+            <div class="har-sec-head">
+              <h3>HTTP Request Sequence</h3>
+              <span class="har-sec-meta num" id="har_req_meta"></span>
+            </div>
+            <div class="table-wrap scroll-y">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Status</th>
+                    <th>Method</th>
+                    <th>Host &amp; Path</th>
+                    <th class="r">Latency</th>
+                  </tr>
+                </thead>
+                <tbody id="har_req_body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: RUN HISTORY ==================== -->
+    <section class="view" id="view_runs">
+      <div class="page-head">
+        <div>
+          <h1>Run History</h1>
+          <p class="page-sub">Filter saved sessions, edit notes, compare any two runs side by side, or export your manifest.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-sm" id="btn_compare_selected" type="button" disabled>
+            <span data-icon="columns" data-size="13"></span>
+            <span id="btn_compare_lbl">Compare (0/2)</span>
+          </button>
+          <button class="btn btn-sm" id="btn_exp_csv" type="button">
+            <span data-icon="download" data-size="13"></span>
+            <span>Export CSV</span>
+          </button>
+          <button class="btn btn-sm" id="btn_exp_md" type="button">
+            <span data-icon="file" data-size="13"></span>
+            <span>Export Markdown</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="runs-toolbar">
+        <div class="search-wrap">
+          <span data-icon="search" data-size="14"></span>
+          <input class="inp search-inp" type="text" id="runs_search" placeholder="Filter by label, build version, clip, or notes...">
+        </div>
+        <div class="filter-pills" id="runs_filter_pills">
+          <button class="fpill on" type="button" data-f="ALL">All</button>
+          <button class="fpill" type="button" data-f="PASS">PASS</button>
+          <button class="fpill" type="button" data-f="FAIL">FAIL</button>
+          <button class="fpill" type="button" data-f="ABORT">ABORT</button>
+          <button class="fpill" type="button" data-f="RETRY">RETRY</button>
+          <button class="fpill" type="button" data-f="control">Control</button>
+        </div>
+      </div>
+
+      <div class="panel table-panel">
+        <div class="table-wrap">
+          <table class="data-table runs-table">
+            <thead>
+              <tr>
+                <th class="col-chk" title="Select 2 runs to compare">Cmp</th>
+                <th>Timestamp</th>
+                <th>Run Label</th>
+                <th>Build &amp; Mode</th>
+                <th>Verdict</th>
+                <th class="r">Post-VP8 b3</th>
+                <th class="r">8×8 Peak</th>
+                <th class="r">HF Texture</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody id="runs_tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- RUN DETAIL SLIDE-OVER DRAWER -->
+    <aside class="drawer" id="run_drawer" hidden>
+      <div class="drawer-head">
+        <div>
+          <h2 id="drawer_label">run01</h2>
+          <span class="drawer-sub num" id="drawer_meta"></span>
+        </div>
+        <button class="btn btn-ghost btn-icon btn-sm" id="btn_close_drawer" type="button" aria-label="Close">
+          <span data-icon="x" data-size="15"></span>
+        </button>
+      </div>
+      <div class="drawer-body" id="drawer_body"></div>
+      <div class="drawer-foot">
+        <button class="btn btn-sm btn-danger" id="btn_drawer_delete" type="button">
+          <span data-icon="trash" data-size="13"></span>
+          <span>Delete</span>
+        </button>
+        <div class="spacer"></div>
+        <button class="btn btn-sm" id="btn_drawer_analyze" type="button">
+          <span data-icon="activity" data-size="13"></span>
+          <span>Open in Analysis</span>
+        </button>
+        <button class="btn btn-sm btn-primary" id="btn_drawer_save" type="button">Save Changes</button>
+      </div>
+    </aside>
+  </main>
+</div>
+
+<!-- CONNECTION & SETTINGS MODAL -->
+<div class="scrim" id="settings_scrim" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal_settings_title">
+    <div class="modal-head">
+      <div>
+        <h2 id="modal_settings_title">Connection &amp; Settings</h2>
+        <p class="modal-sub">Configure iPhone read-only SSH telemetry, local capture proxy port, and software updates.</p>
+      </div>
+      <button class="btn btn-ghost btn-icon btn-sm" id="btn_close_settings" type="button" aria-label="Close">
+        <span data-icon="x" data-size="15"></span>
+      </button>
+    </div>
+
+    <div class="modal-body">
+      <div class="set-group">
+        <div class="set-group-head">iPhone SSH Connection (Read-Only Telemetry)</div>
+        <div class="set-body">
+          <div class="field">
+            <label class="field-lbl" for="s_ip">iPhone Wi-Fi IP Address</label>
+            <input class="inp num" type="text" id="s_ip" placeholder="e.g. 192.168.1.50">
+            <span class="field-hint">Find this in iPhone Settings → Wi-Fi → tap (i) beside your network.</span>
+          </div>
+
+          <div class="field">
+            <label class="field-lbl" for="s_key">SSH Private Key File</label>
+            <div class="input-with-btn">
+              <input class="inp num" type="text" id="s_key" placeholder="Click Browse to pick your SSH key file">
+              <button class="btn btn-sm" id="btn_browse_key" type="button">
+                <span data-icon="key" data-size="13"></span>
+                <span>Browse...</span>
+              </button>
+            </div>
+            <span class="field-hint">Works on both macOS (~/.ssh/) and Windows (%USERPROFILE%\.ssh\).</span>
+          </div>
+
+          <div class="test-bar">
+            <button class="btn btn-sm" id="btn_modal_test" type="button">
+              <span data-icon="wifi" data-size="13"></span>
+              <span>Test Connection</span>
+            </button>
+            <span class="test-result" id="modal_test_result"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="set-group">
+        <div class="set-group-head">Capture Proxy &amp; Oracle Defaults</div>
+        <div class="set-body three-col">
+          <div class="field">
+            <label class="field-lbl" for="s_port">Proxy Port</label>
+            <input class="inp num" type="number" id="s_port" min="1024" max="65535" value="8888">
+          </div>
+          <div class="field">
+            <label class="field-lbl" for="s_bitrate">VP8 Bitrate</label>
+            <select class="inp sel" id="s_bitrate">
+              <option value="500k">500 kbps</option>
+              <option value="1000k">1000 kbps (Default)</option>
+              <option value="1500k">1500 kbps</option>
+              <option value="2000k">2000 kbps</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-lbl" for="s_size">Frame Geometry</label>
+            <select class="inp sel" id="s_size">
+              <option value="640x480">640 × 480</option>
+              <option value="1280x720">1280 × 720</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="set-group">
+        <div class="set-group-head">Software Updates</div>
+        <div class="set-body update-modal-row">
+          <div>
+            <b id="modal_upd_ver">SpecterCam Studio v1.1.0</b>
+            <div class="field-hint" id="modal_upd_status">Checks GitHub Releases (aaronvstory/spectercam-studio) with staged Restart &amp; Update.</div>
+          </div>
+          <div class="update-modal-btns">
+            <button class="btn btn-sm" id="btn_modal_check_upd" type="button">Check Now</button>
+            <button class="btn btn-sm btn-ghost" id="btn_modal_releases" type="button">
+              <span data-icon="external" data-size="13"></span>
+              <span>Releases</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-foot">
+      <button class="btn btn-sm" id="btn_cancel_settings" type="button">Cancel</button>
+      <button class="btn btn-sm btn-primary" id="btn_save_settings" type="button">Save &amp; Connect</button>
+    </div>
   </div>
 </div>
 
-<div class="shell">
-  <div class="devbar">
-    <div class="dev-items">
-      <div class="kv"><span>Phone</span><b id="d_ip">Not set</b></div>
-      <div class="kv"><span>Build</span><b id="d_ver">-</b></div>
-      <div class="kv"><span>__text</span><b id="d_sha">-</b></div>
-      <div class="kv"><span>Mode</span><span id="d_mode" class="pill p-dim">idle</span></div>
-      <div class="kv"><span>pg/ct/ll/gr/mir</span><b id="d_tun">-</b></div>
-      <div class="kv"><span>Clip</span><b id="d_clip">-</b></div>
-    </div>
-    <button class="btn sm" id="btn_probe">Probe Phone</button>
-  </div>
+<div class="toasts" id="toasts"></div>
 
-  <!-- TAB 1: CAPTURE RUNNER -->
-  <section class="pane on" id="pane_capture">
-    <div class="grid2">
-      <div class="card">
-        <h2>Timed Capture <span id="cap_state" class="pill p-dim">IDLE</span></h2>
-        <div class="presets">
-          <button class="btn sm" data-preset="control_real" data-verdict="control">Control (Real Cam)</button>
-          <button class="btn sm" data-preset="run01_vcam" data-verdict="pending">VCam Run 1</button>
-          <button class="btn sm" data-preset="run02_vcam" data-verdict="pending">VCam Run 2</button>
-          <button class="btn sm" data-preset="run03_vcam" data-verdict="pending">VCam Run 3</button>
-        </div>
-
-        <div class="timer-box" id="timer_box">
-          <div class="clock" id="clock">00:00.0</div>
-          <div class="clock-sub" id="clock_sub">Click Start right as the live run begins on the device</div>
-          <div class="timer-actions">
-            <button class="btn primary" id="btn_start">Start Capture</button>
-            <button class="btn danger" id="btn_stop" disabled>Stop &amp; Mark Time</button>
-            <button class="btn" id="btn_reset">Reset</button>
-          </div>
-        </div>
-
-        <div class="row2">
-          <label class="fld"><span>Run Label</span><input type="text" id="f_label" value="run01_vcam" placeholder="run01_vcam"></label>
-          <label class="fld"><span>Device IP (SSH)</span><input type="text" id="f_ip" placeholder="192.168.1.100"></label>
-        </div>
-        <div class="row2">
-          <label class="fld"><span>SSH Key Path</span><input type="text" id="f_key" placeholder="~/.ssh/id_ed25519"></label>
-          <label class="fld"><span>VP8 Bench Bitrate</span><input type="text" id="f_bitrate" value="1000k"></label>
-        </div>
-        <div class="row2">
-          <div class="fld">
-            <span class="fld-lbl">Verdict</span>
-            <div class="pills-pick" id="pick_verdict">
-              <button class="pp ok" data-v="PASS">PASS</button>
-              <button class="pp bad" data-v="FAIL">FAIL</button>
-              <button class="pp" data-v="control">Control</button>
-              <button class="pp on" data-v="pending">Pending</button>
-            </div>
-          </div>
-          <div class="fld">
-            <span class="fld-lbl">Detect Mask Captured?</span>
-            <div class="pills-pick" id="pick_mask">
-              <button class="pp" data-v="yes">Yes</button>
-              <button class="pp on" data-v="no">No</button>
-              <button class="pp" data-v="na">N/A</button>
-            </div>
-          </div>
-        </div>
-        <label class="fld"><span>Notes</span><input type="text" id="f_notes" placeholder="Lighting, smile timing, observations..."></label>
-        <div class="save-bar">
-          <button class="btn primary" id="btn_save">Save Run to Manifest</button>
-          <label class="chk"><input type="checkbox" id="f_arm_dump"> Arm 60-frame NV12 dump on Start (DEV engine)</label>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Attach Run Artifacts (Optional)</h2>
-        <div class="drop" id="drop_bin">
-          <b>NV12 Frame Dump (.bin)</b>
-          <div class="drop-sub" id="bin_name">Click or drop a .bin dump to compute Pre + Deterministic Post-VP8 + HF metrics</div>
-        </div>
-        <div class="drop" id="drop_har">
-          <b>Offline HAR Archive (.har)</b>
-          <div class="drop-sub" id="har_name">Click or drop an exported .har file for request, SDP, and detect timeline</div>
-        </div>
-        <h2 style="margin-top:16px;">Activity Log</h2>
-        <div class="prebox" id="cap_log">Ready. Enter your phone IP (optional) and click Probe Phone, or drop a .bin/.har artifact directly.</div>
-      </div>
-    </div>
-  </section>
-
-  <!-- TAB 2: ORACLE ANALYZER -->
-  <section class="pane" id="pane_oracle">
-    <div class="card" style="margin-bottom:14px;">
-      <h2>
-        <span>Oracle Run Inspector &amp; Comparator</span>
-        <button class="btn sm" id="btn_quick_drop">Quick Inspect File (.bin / .har)</button>
-      </h2>
-      <div class="row2">
-        <label class="fld" style="margin:0;"><span>Primary Run (Run A)</span><select id="sel_runA"></select></label>
-        <label class="fld" style="margin:0;"><span>Compare Against (Run B)</span><select id="sel_runB"></select></label>
-      </div>
-    </div>
-
-    <div class="kpis">
-      <div class="kpi"><div class="kpi-l">Post-VP8 Variance</div><div class="kpi-v" id="k_pb3">-</div><div class="kpi-m" id="k_ratio">ratio vs sensor</div></div>
-      <div class="kpi"><div class="kpi-l">Post-VP8 Lag-1</div><div class="kpi-v" id="k_lag">-</div><div class="kpi-m" id="k_lags">sensor baseline</div></div>
-      <div class="kpi"><div class="kpi-l">Post-VP8 8x8 FFT</div><div class="kpi-v" id="k_8x8">-</div><div class="kpi-m" id="k_8x8s">sensor baseline</div></div>
-      <div class="kpi"><div class="kpi-l">Pre HF Texture</div><div class="kpi-v" id="k_hf">-</div><div class="kpi-m" id="k_hfs">sensor baseline</div></div>
-    </div>
-
-    <div class="grid2">
-      <div class="card">
-        <h2>Sensor vs Run A vs Run B</h2>
-        <canvas id="cmp_chart" width="540" height="170" class="chart"></canvas>
-        <div class="tbl-wrap" style="margin-top:12px;">
-          <table>
-            <thead><tr><th>Metric</th><th>Sensor Arm-0</th><th>Run A</th><th>Run B</th></tr></thead>
-            <tbody id="ora_cmp_body"></tbody>
-          </table>
-        </div>
-        <h2 style="margin-top:16px;">HAR Media Constraints &amp; SDP</h2>
-        <div class="prebox" id="ora_sdp">No HAR attached to this run.</div>
-      </div>
-
-      <div class="card">
-        <h2>Detect Mask Transitions (HAR)</h2>
-        <div class="prebox" id="ora_detect" style="margin-bottom:14px;">No detect events in this run.</div>
-        <h2>HTTP Request Sequence (HAR)</h2>
-        <div class="tbl-wrap" style="max-height:300px;overflow:auto;">
-          <table>
-            <thead><tr><th>t (s)</th><th>Status</th><th>Method</th><th>Path</th><th>ms</th></tr></thead>
-            <tbody id="ora_req_body"></tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- TAB 3: RUN MANIFEST LEDGER -->
-  <section class="pane" id="pane_ledger">
-    <div class="card">
-      <h2>
-        <span>Run Manifest Ledger</span>
-        <span style="display:flex;gap:6px;">
-          <button class="btn sm" id="btn_exp_csv">Export CSV</button>
-          <button class="btn sm" id="btn_exp_md">Export Markdown</button>
-        </span>
-      </h2>
-      <div class="tbl-wrap">
-        <table>
-          <thead>
-            <tr><th>Time</th><th>Label</th><th>Build / __text</th><th>pg/ct/ll/gr/mir</th><th>Clip</th><th>Pre b3</th><th>Post b3 (Ratio)</th><th>Post 8x8</th><th>HF Lap</th><th>Verdict</th><th>Mask</th><th>Notes</th></tr>
-          </thead>
-          <tbody id="ledger_body"></tbody>
-        </table>
-      </div>
-    </div>
-  </section>
-</div>
-<div class="toast" id="toast"></div>
+<script src="icons.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

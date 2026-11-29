@@ -53,6 +53,15 @@ class RunStore {
     try { return JSON.parse(fs.readFileSync(this.baselinePath, 'utf8')); } catch (_) { return null; }
   }
 
+  hasArtifacts(label) {
+    if (!label) return { bin: false, har: false, json: false };
+    return {
+      bin: fs.existsSync(path.join(this.runsDir, `${label}.bin`)),
+      har: fs.existsSync(path.join(this.runsDir, `${label}.har`)),
+      json: fs.existsSync(path.join(this.runsDir, `${label}.json`)),
+    };
+  }
+
   seedControlRowIfEmpty() {
     if (fs.existsSync(this.csvPath)) return;
     const base = this.getBaseline();
@@ -103,16 +112,58 @@ class RunStore {
     return null;
   }
 
+  writeAllRows(rows) {
+    fs.mkdirSync(this.runsDir, { recursive: true });
+    const header = CSV_FIELDS.join(',');
+    const body = rows.map((r) => CSV_FIELDS.map((k) => csvEscape(r[k] ?? '')).join(','));
+    fs.writeFileSync(this.csvPath, [header, ...body].join('\n') + '\n', 'utf8');
+    this.rewriteMarkdown();
+  }
+
   appendRow(row) {
     fs.mkdirSync(this.runsDir, { recursive: true });
     const exists = fs.existsSync(this.csvPath);
-    const line = CSV_FIELDS.map(k => csvEscape(row[k] ?? '')).join(',') + '\n';
+    const line = CSV_FIELDS.map((k) => csvEscape(row[k] ?? '')).join(',') + '\n';
     if (!exists) {
       fs.writeFileSync(this.csvPath, CSV_FIELDS.join(',') + '\n' + line, 'utf8');
     } else {
       fs.appendFileSync(this.csvPath, line, 'utf8');
     }
     this.rewriteMarkdown();
+  }
+
+  updateRow(label, patch) {
+    const rows = this.listRows();
+    let updated = null;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].label === label) {
+        if (patch.verdict !== undefined) rows[i].verdict = String(patch.verdict).slice(0, 32);
+        if (patch.mask_present !== undefined) rows[i].mask_present = String(patch.mask_present).slice(0, 16);
+        if (patch.notes !== undefined) rows[i].notes = String(patch.notes).slice(0, 300);
+        updated = rows[i];
+        break;
+      }
+    }
+    if (!updated) return null;
+    this.writeAllRows(rows);
+    return updated;
+  }
+
+  deleteRow(label, { force = false } = {}) {
+    if (label === 'sensor_arm0' && !force) {
+      return { ok: false, error: 'The bundled iPhone 11 sensor baseline cannot be deleted.' };
+    }
+    const rows = this.listRows();
+    const next = rows.filter((r) => r.label !== label);
+    if (next.length === rows.length) {
+      return { ok: false, error: `Run "${label}" not found.` };
+    }
+    this.writeAllRows(next);
+    for (const ext of ['.bin', '.har', '.json']) {
+      const fp = path.join(this.runsDir, `${label}${ext}`);
+      try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+    }
+    return { ok: true };
   }
 
   rewriteMarkdown() {
@@ -132,7 +183,7 @@ class RunStore {
         r.timestamp, r.label, r.build_ver, r.engine_text_sha8, r.engine_mode, tun, r.clip_sha8,
         r.pre_b3_int, r.post_b3_int, r.post_b3_ratio, r.post_lag1, r.post_8x8_db, r.pre_hf_lap,
         r.verdict, r.mask_present, (r.notes || '').replace(/\|/g, '/'),
-      ].map(v => v || '-');
+      ].map((v) => v || '-');
       lines.push('| ' + cells.join(' | ') + ' |');
     }
     fs.writeFileSync(this.mdPath, lines.join('\n') + '\n', 'utf8');

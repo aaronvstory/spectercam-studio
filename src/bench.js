@@ -2,7 +2,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawnSync, spawn } = require('child_process');
 
 let ffmpegStaticPath = null;
 try {
@@ -601,13 +601,14 @@ function vp8Roundtrip(rawFrames, { bitrate = '1000k', fps = 0, targetSize = null
       '-c:v', 'libvpx', '-b:v', bitrate, '-minrate', bitrate, '-maxrate', bitrate,
       '-deadline', 'good', '-cpu-used', '4', '-threads', '1', '-g', '30', '-lag-in-frames', '0',
       '-error-resilient', '1', '-pix_fmt', 'yuv420p', webm,
-    ], { input: rawIn, maxBuffer: 128 * 1024 * 1024 });
+    ], { input: rawIn, maxBuffer: 128 * 1024 * 1024, windowsHide: true });
     if (enc.error) return { frames: [], error: `ffmpeg unavailable: ${enc.error.message}` };
     if (enc.status !== 0) return { frames: [], error: `VP8 encode failed: ${(enc.stderr || '').toString().trim()}` };
 
     const dec = spawnSync(ff, [
       '-v', 'error', '-i', webm, '-f', 'rawvideo', '-pix_fmt', 'nv12', '-',
-    ], { maxBuffer: 128 * 1024 * 1024 });
+    ], { maxBuffer: 128 * 1024 * 1024, windowsHide: true });
+    if (dec.error) return { frames: [], error: `ffmpeg unavailable: ${dec.error.message}` };
     if (dec.status !== 0) return { frames: [], error: `VP8 decode failed: ${(dec.stderr || '').toString().trim()}` };
 
     const out = dec.stdout;
@@ -647,10 +648,244 @@ function benchDumpFile(dumpPath, { baseline = null, targetSize = [640, 480], bit
   return out;
 }
 
+function spawnFfmpegAsync(ff, args, inputBuf) {
+  return new Promise((resolve) => {
+    const child = spawn(ff, args, { windowsHide: true });
+    const outChunks = [];
+    const errChunks = [];
+    let settled = false;
+    const done = (res) => { if (!settled) { settled = true; resolve(res); } };
+    child.stdout.on('data', (c) => outChunks.push(c));
+    child.stderr.on('data', (c) => errChunks.push(c));
+    child.on('error', (error) => done({ status: -1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), error }));
+    child.on('close', (code) => done({
+      status: code === null ? -1 : code,
+      stdout: Buffer.concat(outChunks),
+      stderr: Buffer.concat(errChunks),
+      error: null,
+    }));
+    if (inputBuf) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(inputBuf);
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+async function vp8RoundtripAsync(rawFrames, { bitrate = '1000k', fps = 0, targetSize = null } = {}) {
+  const matched = selectGeometry(rawFrames, targetSize);
+  if (!matched.length) return { frames: [], error: 'No frames matched geometry' };
+  const w = matched[0].w, h = matched[0].h;
+  if ((w & 1) || (h & 1)) return { frames: [], error: `Odd dimensions ${w}x${h}` };
+
+  let effFps = fps;
+  if (!effFps || effFps <= 0) {
+    const dpts = [];
+    for (let i = 1; i < matched.length; i++) {
+      if (matched[i].pts_ns > matched[i - 1].pts_ns && matched[i - 1].pts_ns > 0) {
+        dpts.push((matched[i].pts_ns - matched[i - 1].pts_ns) / 1e6);
+      }
+    }
+    effFps = dpts.length ? Math.max(1, Math.round(1000 / Math.max(1, median(dpts)))) : 15;
+  }
+
+  const ysz = w * h, uvsz = w * (h >> 1), fsz = ysz + uvsz;
+  const rawIn = Buffer.allocUnsafe(matched.length * fsz);
+  for (let i = 0; i < matched.length; i++) {
+    rawIn.set(matched[i].y, i * fsz);
+    rawIn.set(matched[i].uv, i * fsz + ysz);
+  }
+
+  const webm = path.join(os.tmpdir(), `spcam_vp8_${process.pid}_${Date.now()}.webm`);
+  const ff = getFfmpegPath();
+  try {
+    const enc = await spawnFfmpegAsync(ff, [
+      '-v', 'error', '-y',
+      '-f', 'rawvideo', '-pix_fmt', 'nv12', '-s', `${w}x${h}`, '-r', String(effFps), '-i', '-',
+      '-c:v', 'libvpx', '-b:v', bitrate, '-minrate', bitrate, '-maxrate', bitrate,
+      '-deadline', 'good', '-cpu-used', '4', '-threads', '1', '-g', '30', '-lag-in-frames', '0',
+      '-error-resilient', '1', '-pix_fmt', 'yuv420p', webm,
+    ], rawIn);
+    if (enc.error) return { frames: [], error: `ffmpeg unavailable: ${enc.error.message}` };
+    if (enc.status !== 0) return { frames: [], error: `VP8 encode failed: ${enc.stderr.toString().trim()}` };
+
+    const dec = await spawnFfmpegAsync(ff, [
+      '-v', 'error', '-i', webm, '-f', 'rawvideo', '-pix_fmt', 'nv12', '-',
+    ]);
+    if (dec.status !== 0) return { frames: [], error: `VP8 decode failed: ${dec.stderr.toString().trim()}` };
+
+    const out = dec.stdout;
+    const n = Math.min(matched.length, Math.floor(out.length / fsz));
+    const rt = [];
+    for (let i = 0; i < n; i++) {
+      const off = i * fsz;
+      rt.push({
+        ...matched[i],
+        y: new Uint8Array(out.buffer, out.byteOffset + off, ysz).slice(),
+        uv: new Uint8Array(out.buffer, out.byteOffset + off + ysz, uvsz).slice(),
+      });
+    }
+    return { frames: rt, fps: effFps, error: null };
+  } finally {
+    try { if (fs.existsSync(webm)) fs.unlinkSync(webm); } catch (_) {}
+  }
+}
+
+async function benchDumpFileAsync(dumpPath, { baseline = null, targetSize = [640, 480], bitrate = '1000k', fps = 0, runVp8 = true } = {}) {
+  const frames = loadFrames(dumpPath);
+  const pre = analyzeFrames(frames, baseline, targetSize);
+  const out = { ...pre };
+  if (runVp8) {
+    const rt = await vp8RoundtripAsync(frames, { bitrate, fps, targetSize });
+    if (rt.frames.length) {
+      const basePost = (baseline && baseline.post_vp8 && baseline.post_vp8.metrics) || baseline;
+      out.post_vp8 = {
+        bitrate,
+        fps: rt.fps,
+        metrics: analyzeFrames(rt.frames, basePost, targetSize),
+      };
+    } else if (rt.error) {
+      out.vp8_error = rt.error;
+    }
+  }
+  return out;
+}
+
+// Plain-English 5-check oracle summary for UI display and quick diagnostics.
+function evaluateOracleVerdict(benchData, baseline) {
+  if (!benchData || !benchData.bench1) return null;
+  const b1 = benchData.bench1;
+  const b2 = benchData.bench2 || {};
+  const b3 = benchData.bench3 || {};
+  const b4 = benchData.bench4 || {};
+  const b5 = benchData.bench5 || {};
+  const pm = benchData.post_vp8 && benchData.post_vp8.metrics;
+  const basePost = baseline && baseline.post_vp8 && baseline.post_vp8.metrics;
+
+  const baseB1 = (baseline && baseline.bench1) || { fourcc: '420v', prim: 'ITU_R_709_2', xfer: 'ITU_R_709_2', mtx: 'ITU_R_601_4' };
+  const fmtOk = b1.fourcc === baseB1.fourcc && b1.prim === baseB1.prim && b1.xfer === baseB1.xfer && b1.mtx === baseB1.mtx;
+
+  const cadOk = Boolean(b2.pass && (b2.zero_diff_frames || 0) === 0);
+
+  const postB3 = pm && pm.bench3 ? pm.bench3.b_intercept : null;
+  const basePostB3 = basePost && basePost.bench3 ? basePost.bench3.b_intercept : null;
+  const postRatio = (postB3 !== null && basePostB3 && basePostB3 > 0) ? (postB3 / basePostB3) : null;
+  let grainStatus = 'pass';
+  if (postRatio !== null) {
+    if (postRatio < 0.45 || postRatio > 2.2) grainStatus = 'fail';
+    else if (postRatio < 0.70 || postRatio > 1.50) grainStatus = 'warn';
+  } else if (b3.pass === false) {
+    grainStatus = 'warn';
+  }
+
+  const preLag = typeof b4.lag1_corr_mean === 'number' ? b4.lag1_corr_mean : null;
+  const postLag = pm && pm.bench4 ? pm.bench4.lag1_corr_mean : null;
+  const basePostLag = basePost && basePost.bench4 ? basePost.bench4.lag1_corr_mean : null;
+  let lagStatus = 'pass';
+  if (preLag !== null && Math.abs(preLag) > 0.35) lagStatus = 'fail';
+  else if (preLag !== null && Math.abs(preLag) > 0.15) lagStatus = 'warn';
+
+  const post8x8 = pm && pm.bench5 ? pm.bench5.fft_8x8_peak_db : b5.fft_8x8_peak_db;
+  const hfLap = typeof b5.hf_lap_var === 'number' ? b5.hf_lap_var : null;
+  const baseHfLap = baseline && baseline.bench5 ? baseline.bench5.hf_lap_var : null;
+  const hfRatio = (hfLap !== null && baseHfLap && baseHfLap > 0) ? (hfLap / baseHfLap) : null;
+  let blockStatus = 'pass';
+  if (typeof post8x8 === 'number' && post8x8 > 3.0) blockStatus = 'fail';
+  else if (hfRatio !== null && hfRatio < 0.55) blockStatus = 'warn';
+
+  const checks = [
+    {
+      id: 'format',
+      title: 'Format & Color',
+      status: fmtOk ? 'pass' : 'fail',
+      value: `${b1.fourcc} · ${b1.w}×${b1.h}`,
+      sub: `${b1.prim.replace('ITU_R_', 'Rec.')} / ${b1.mtx.replace('ITU_R_', 'BT.')}`,
+      baseline: `${baseB1.fourcc} · ${baseB1.prim.replace('ITU_R_', 'Rec.')} / ${baseB1.mtx.replace('ITU_R_', 'BT.')}`,
+      explain: fmtOk
+        ? 'Pixel format and color tags match the real iPhone 11 front camera.'
+        : 'Colorimetry or pixel format differs from the iPhone 11 camera baseline.',
+    },
+    {
+      id: 'cadence',
+      title: 'Frame Cadence',
+      status: cadOk ? 'pass' : 'fail',
+      value: `${(b2.d_pts_mean_ms || 0).toFixed(1)} ms`,
+      sub: `${b2.zero_diff_frames || 0} frozen · ${b1.frames} frames`,
+      baseline: baseline && baseline.bench2 ? `${baseline.bench2.d_pts_mean_ms.toFixed(1)} ms · 0 frozen` : '66.7 ms · 0 frozen',
+      explain: cadOk
+        ? 'Frames advance smoothly with no duplicate or frozen frames.'
+        : `Detected ${b2.zero_diff_frames || 0} frozen duplicate frames in the capture.`,
+    },
+    {
+      id: 'grain',
+      title: 'Grain Variance (VP8)',
+      status: grainStatus,
+      value: postB3 !== null ? postB3.toFixed(3) : (b3.b_intercept || 0).toFixed(3),
+      sub: postRatio !== null
+        ? `${postRatio.toFixed(2)}× sensor · Pre ${(b3.b_intercept || 0).toFixed(2)}`
+        : `Pre-encode ${(b3.b_intercept || 0).toFixed(3)}`,
+      baseline: basePostB3 !== null ? `Sensor ${basePostB3.toFixed(3)} (Pre ${baseline.bench3.b_intercept.toFixed(2)})` : '-',
+      explain: grainStatus === 'pass'
+        ? 'Sensor grain survives VP8 compression at natural iPhone 11 levels.'
+        : (postRatio !== null && postRatio < 0.7
+          ? 'Noise floor drops too low after VP8 compression (looks over-smoothed).'
+          : 'Grain variance diverges from the real iPhone 11 sensor after VP8.'),
+    },
+    {
+      id: 'lag1',
+      title: 'Temporal Lag-1',
+      status: lagStatus,
+      value: postLag !== null ? `${postLag >= 0 ? '+' : ''}${postLag.toFixed(4)}` : (preLag !== null ? `${preLag >= 0 ? '+' : ''}${preLag.toFixed(4)}` : '-'),
+      sub: preLag !== null ? `Pre-encode ${preLag >= 0 ? '+' : ''}${preLag.toFixed(4)}` : '-',
+      baseline: basePostLag !== null ? `Sensor ${basePostLag >= 0 ? '+' : ''}${basePostLag.toFixed(4)} (Pre +${baseline.bench4.lag1_corr_mean.toFixed(4)})` : '-',
+      explain: lagStatus === 'pass'
+        ? 'Frame-to-frame noise is naturally uncorrelated before encoding.'
+        : 'High frame-to-frame noise correlation suggests static or repeated grain.',
+    },
+    {
+      id: 'blocking',
+      title: '8×8 Blocking',
+      status: blockStatus,
+      value: typeof post8x8 === 'number' ? `${post8x8 >= 0 ? '+' : ''}${post8x8.toFixed(2)} dB` : '-',
+      sub: hfLap !== null ? `HF sharpness ${hfLap.toFixed(1)} LapVar` : '-',
+      baseline: basePost && basePost.bench5 ? `≤ 3.0 dB · Sensor +${basePost.bench5.fft_8x8_peak_db.toFixed(2)} dB · Lap ${baseHfLap ? baseHfLap.toFixed(1) : '-'}` : '≤ 3.0 dB',
+      explain: blockStatus === 'fail'
+        ? `Post-VP8 8×8 grid peak (${post8x8.toFixed(2)} dB) exceeds the 3.0 dB threshold.`
+        : (blockStatus === 'warn'
+          ? 'No 8×8 blocking, but fine surface texture is softer than the iPhone 11 sensor.'
+          : 'Clean frequency spectrum with no 8×8 compression grid artifacts.'),
+    },
+  ];
+
+  const passCount = checks.filter((c) => c.status === 'pass').length;
+  const failCount = checks.filter((c) => c.status === 'fail').length;
+  const warnCount = checks.filter((c) => c.status === 'warn').length;
+  const issues = checks.filter((c) => c.status !== 'pass');
+
+  let headline = `${passCount} / 5 Checks Passed`;
+  let tone = 'pass';
+  let summary = 'All five pipeline checks align closely with the real iPhone 11 front camera baseline.';
+  if (failCount > 0) {
+    tone = 'fail';
+    headline = `${failCount} ${failCount === 1 ? 'Issue' : 'Issues'} Found (${passCount}/5 Passed)`;
+    summary = issues.map((c) => `${c.title}: ${c.explain}`).slice(0, 2).join(' ');
+  } else if (warnCount > 0) {
+    tone = 'warn';
+    headline = `${passCount} / 5 Passed · ${warnCount} ${warnCount === 1 ? 'Warning' : 'Warnings'}`;
+    summary = issues.map((c) => `${c.title}: ${c.explain}`).slice(0, 2).join(' ');
+  }
+
+  return { tone, headline, summary, passCount, warnCount, failCount, checks };
+}
+
 module.exports = {
   loadFrames,
   analyzeFrames,
   vp8Roundtrip,
+  vp8RoundtripAsync,
   benchDumpFile,
+  benchDumpFileAsync,
+  evaluateOracleVerdict,
   getFfmpegPath,
 };

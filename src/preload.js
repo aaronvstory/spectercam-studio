@@ -5,13 +5,59 @@ contextBridge.exposeInMainWorld('studio', {
   getMeta: () => ipcRenderer.invoke('studio:meta'),
   saveSettings: (next) => ipcRenderer.invoke('studio:saveSettings', next),
   probeDevice: (opts) => ipcRenderer.invoke('studio:probeDevice', opts),
+  pullSnapshot: (opts) => ipcRenderer.invoke('studio:pullSnapshot', opts),
   armDump: (opts) => ipcRenderer.invoke('studio:armDump', opts),
+
+  // Built-in 1-click HTTP/HTTPS/WSS Capture Proxy
+  proxyStatus: () => ipcRenderer.invoke('studio:proxyStatus'),
+  proxyStart: (opts) => ipcRenderer.invoke('studio:proxyStart', opts),
+  proxyStop: () => ipcRenderer.invoke('studio:proxyStop'),
+  proxyStartCapture: (opts) => ipcRenderer.invoke('studio:proxyStartCapture', opts),
+  proxyStopAndAnalyze: (opts) => ipcRenderer.invoke('studio:proxyStopAndAnalyze', opts),
+  onProxyStats: (cb) => {
+    const fn = (_e, data) => cb(data);
+    ipcRenderer.on('studio:proxy-stats', fn);
+    return () => ipcRenderer.removeListener('studio:proxy-stats', fn);
+  },
+
+  // Built-in Camera Tester Web App Server
+  testerStatus: () => ipcRenderer.invoke('studio:testerStatus'),
+  testerStart: () => ipcRenderer.invoke('studio:testerStart'),
+  testerStop: () => ipcRenderer.invoke('studio:testerStop'),
+  testerOpenLocal: () => ipcRenderer.invoke('studio:testerOpenLocal'),
+  onTesterState: (cb) => {
+    const fn = (_e, data) => cb(data);
+    ipcRenderer.on('studio:tester-state', fn);
+    return () => ipcRenderer.removeListener('studio:tester-state', fn);
+  },
+
+  // Files & Runs
   pickFile: (opts) => ipcRenderer.invoke('studio:pickFile', opts),
+  pickSshKey: () => ipcRenderer.invoke('studio:pickSshKey'),
   openRunsDir: () => ipcRenderer.invoke('studio:openRunsDir'),
   exportFile: (kind) => ipcRenderer.invoke('studio:exportFile', kind),
+  exportRedactedHar: (srcPath) => ipcRenderer.invoke('studio:exportRedactedHar', srcPath),
   listRuns: () => ipcRenderer.invoke('studio:listRuns'),
   saveRun: (payload) => ipcRenderer.invoke('studio:saveRun', payload),
+  updateRun: (label, patch) => ipcRenderer.invoke('studio:updateRun', { label, patch }),
+  deleteRun: (label) => ipcRenderer.invoke('studio:deleteRun', label),
   analyzeRun: (label) => ipcRenderer.invoke('studio:analyzeRun', label),
+  loadBaseline: () => ipcRenderer.invoke('studio:loadBaseline'),
   importQuickAnalyze: (filePath) => ipcRenderer.invoke('studio:importQuickAnalyze', { filePath }),
   pathForFile: (file) => (webUtils && webUtils.getPathForFile ? webUtils.getPathForFile(file) : file.path),
+
+  // Auto-updater
+  checkUpdate: () => ipcRenderer.invoke('studio:checkUpdate'),
+  downloadUpdate: () => ipcRenderer.invoke('studio:downloadUpdate'),
+  installUpdate: () => ipcRenderer.invoke('studio:installUpdate'),
+  openReleases: () => ipcRenderer.invoke('studio:openReleases'),
+  onUpdateState: (cb) => {
+    const fn = (_e, data) => cb(data);
+    ipcRenderer.on('studio:update-state', fn);
+    return () => ipcRenderer.removeListener('studio:update-state', fn);
+  },
+
+  // Window drag helpers for macOS 27 hiddenInset titlebar
+  dragWindow: (on) => ipcRenderer.invoke('studio:dragWindow', on),
+  toggleZoom: () => ipcRenderer.invoke('studio:toggleZoom'),
 });
