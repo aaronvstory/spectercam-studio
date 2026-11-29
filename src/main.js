@@ -6,6 +6,7 @@ const { app, BrowserWindow, ipcMain, dialog, shell, screen, systemPreferences } 
 
 const bench = require('./bench');
 const har = require('./har');
+const pdfParser = require('./pdf_parser');
 const device = require('./device');
 const updater = require('./updater');
 const { CaptureProxy } = require('./proxy');
@@ -54,8 +55,10 @@ function defaultSettings() {
     ip: '',
     sshKey: '',
     proxyPort: 8888,
-    vp8Bitrate: '1000k',
-    size: '640x480',
+    vp8Profile: 'ingest',
+    vp8Bitrate: '936k',
+    size: '480x640',
+    exportDir: '',
   };
 }
 
@@ -93,6 +96,7 @@ function buildComparison(benchData, baseline) {
   const oursPost = benchData.post_vp8 && benchData.post_vp8.metrics;
   const bpInt = basePost && basePost.bench3 ? basePost.bench3.b_intercept : null;
   const opInt = oursPost && oursPost.bench3 ? oursPost.bench3.b_intercept : null;
+  const ratios = bench.computeMetricRatios(benchData, baseline);
   return {
     sensor_pre_b3: baseline && baseline.bench3 ? baseline.bench3.b_intercept : null,
     sensor_post_b3: bpInt,
@@ -103,12 +107,48 @@ function buildComparison(benchData, baseline) {
     ours_pre_lag1: benchData.bench4 ? benchData.bench4.lag1_corr_mean : null,
     sensor_post_lag1: basePost && basePost.bench4 ? basePost.bench4.lag1_corr_mean : null,
     ours_post_lag1: oursPost && oursPost.bench4 ? oursPost.bench4.lag1_corr_mean : null,
+    sensor_pre_8x8: baseline && baseline.bench5 ? baseline.bench5.fft_8x8_peak_db : null,
+    ours_pre_8x8: benchData.bench5 ? benchData.bench5.fft_8x8_peak_db : null,
     sensor_post_8x8: basePost && basePost.bench5 ? basePost.bench5.fft_8x8_peak_db : null,
     ours_post_8x8: oursPost && oursPost.bench5 ? oursPost.bench5.fft_8x8_peak_db : null,
     sensor_pre_hf_lap: baseline && baseline.bench5 ? baseline.bench5.hf_lap_var : null,
     ours_pre_hf_lap: benchData.bench5 ? benchData.bench5.hf_lap_var : null,
+    sensor_post_hf_lap: basePost && basePost.bench5 ? basePost.bench5.hf_lap_var : null,
+    ours_post_hf_lap: oursPost && oursPost.bench5 ? oursPost.bench5.hf_lap_var : null,
     sensor_pre_hf_hp: baseline && baseline.bench5 ? baseline.bench5.hf_hp_energy : null,
     ours_pre_hf_hp: benchData.bench5 ? benchData.bench5.hf_hp_energy : null,
+    sensor_post_hf_hp: basePost && basePost.bench5 ? basePost.bench5.hf_hp_energy : null,
+    ours_post_hf_hp: oursPost && oursPost.bench5 ? oursPost.bench5.hf_hp_energy : null,
+    ours_mad_6hz_db: benchData.bench2 ? benchData.bench2.mad_6hz_db : null,
+    ours_mod5_min_ratio: benchData.bench2 ? benchData.bench2.mod5_min_ratio : null,
+    ours_hold_dup_frames: benchData.bench2 ? benchData.bench2.hold_dup_frames : null,
+    ratios,
+  };
+}
+
+function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, baseline, harData, pdfData }) {
+  const comparison = buildComparison(metrics, baseline);
+  const oracle = bench.evaluateOracleVerdict(metrics, baseline);
+  return {
+    schema_version: '1.2.0',
+    label,
+    run_folder: runFolder || '',
+    created_at: new Date().toISOString(),
+    vp8_profile: (metrics && metrics.vp8_profile) || vp8Profile || 'ingest',
+    device: deviceInfo || null,
+    bench: metrics || null,
+    comparison,
+    ratios: comparison ? comparison.ratios : [],
+    oracle,
+    har_summary: harData ? {
+      file: harData.file,
+      entry_count: harData.entry_count,
+      ws_frame_count: harData.ws_frame_count,
+      detect_summary: harData.detect_summary,
+      sdp_summary: harData.sdp_summary,
+      media_constraints: harData.media_constraints,
+    } : null,
+    vendor_pdf: pdfData || null,
   };
 }
 
@@ -164,8 +204,15 @@ async function saveRunInternal(payload) {
   const cfg = loadSettings();
   const ip = payload.ip !== undefined ? payload.ip : cfg.ip;
   const sshKey = payload.sshKey !== undefined ? payload.sshKey : cfg.sshKey;
-  const bitrate = payload.vp8Bitrate || cfg.vp8Bitrate || '1000k';
-  const targetSize = parseSize(payload.size || cfg.size);
+  const vp8Profile = payload.vp8Profile || cfg.vp8Profile || 'ingest';
+  const profSpec = bench.VP8_PROFILES[vp8Profile];
+  const bitrate = payload.vp8Bitrate || (profSpec ? profSpec.bitrate : cfg.vp8Bitrate) || '936k';
+  const targetSize = payload.size
+    ? parseSize(payload.size)
+    : (profSpec ? [profSpec.width, profSpec.height] : parseSize(cfg.size));
+
+  const runFolderObj = payload.runFolder || store.createRunFolder(label);
+  const { folderName, folderPath } = runFolderObj;
 
   let info = {
     build_ver: 'offline', engine_text_sha8: 'offline', engine_mode: 'offline',
@@ -179,12 +226,12 @@ async function saveRunInternal(payload) {
 
   let dumpLocal = null;
   if (payload.binPath && fs.existsSync(payload.binPath)) {
-    dumpLocal = path.join(store.runsDir, `${label}.bin`);
+    dumpLocal = path.join(folderPath, 'dump.bin');
     if (path.resolve(payload.binPath) !== path.resolve(dumpLocal)) {
       fs.copyFileSync(payload.binPath, dumpLocal);
     }
   } else if (payload.pullDevDump && info.has_dumper) {
-    const dest = path.join(store.runsDir, `${label}.bin`);
+    const dest = path.join(folderPath, 'dump.bin');
     const pulled = await device.scpPullAsync(ip, sshKey, '/var/jb/tmp/spcam_s1_dump.bin', dest);
     if (pulled.rc === 0 && fs.existsSync(dest) && fs.statSync(dest).size > 1024) {
       dumpLocal = dest;
@@ -193,17 +240,36 @@ async function saveRunInternal(payload) {
 
   let harLocal = null;
   if (payload.harPath && fs.existsSync(payload.harPath)) {
-    harLocal = path.join(store.runsDir, `${label}.har`);
+    harLocal = path.join(folderPath, 'capture.har');
     if (path.resolve(payload.harPath) !== path.resolve(harLocal)) {
       fs.copyFileSync(payload.harPath, harLocal);
+    }
+  }
+
+  let pdfLocal = null;
+  let pdfData = null;
+  if (payload.pdfPath && fs.existsSync(payload.pdfPath)) {
+    pdfLocal = path.join(folderPath, 'vendor_report.pdf');
+    if (path.resolve(payload.pdfPath) !== path.resolve(pdfLocal)) {
+      fs.copyFileSync(payload.pdfPath, pdfLocal);
+    }
+    try {
+      pdfData = pdfParser.parseVendorPdf(pdfLocal);
+    } catch (_) {
+      pdfData = null;
     }
   }
 
   const baseline = store.getBaseline();
   let metrics = null;
   if (dumpLocal) {
-    metrics = await bench.benchDumpFileAsync(dumpLocal, { baseline, targetSize, bitrate, runVp8: true });
-    fs.writeFileSync(path.join(store.runsDir, `${label}.json`), JSON.stringify(metrics, null, 2), 'utf8');
+    metrics = await bench.benchDumpFileAsync(dumpLocal, {
+      baseline,
+      profile: vp8Profile,
+      targetSize,
+      bitrate,
+      runVp8: true,
+    });
   }
 
   const harData = harLocal ? har.analyzeHarFile(harLocal) : null;
@@ -211,15 +277,36 @@ async function saveRunInternal(payload) {
     ? 'yes'
     : String(payload.mask || 'no').slice(0, 16);
 
+  const oracleBundle = buildOracleBundle({
+    label,
+    runFolder: folderName,
+    vp8Profile,
+    deviceInfo: info,
+    metrics,
+    baseline,
+    harData,
+    pdfData,
+  });
+  fs.writeFileSync(path.join(folderPath, 'oracle.json'), JSON.stringify(oracleBundle, null, 2), 'utf8');
+
   const basePostB3 = baseline && baseline.post_vp8 && baseline.post_vp8.metrics && baseline.post_vp8.metrics.bench3
     ? baseline.post_vp8.metrics.bench3.b_intercept
     : null;
 
   let preB3 = '-', postB3 = '-', postRatio = '-', postLag = '-', post8x8 = '-', preLap = '-', preHp = '-';
+  let cad6Hz = '-', mod5Str = '-';
   if (metrics) {
     preB3 = metrics.bench3.b_intercept.toFixed(3);
     preLap = metrics.bench5.hf_lap_var.toFixed(1);
     preHp = metrics.bench5.hf_hp_energy.toFixed(2);
+    if (metrics.bench2) {
+      if (typeof metrics.bench2.mad_6hz_db === 'number') {
+        cad6Hz = `${metrics.bench2.mad_6hz_db >= 0 ? '+' : ''}${metrics.bench2.mad_6hz_db.toFixed(1)}dB`;
+      }
+      if (typeof metrics.bench2.mod5_min_ratio === 'number') {
+        mod5Str = `${metrics.bench2.mod5_min_ratio.toFixed(2)}x`;
+      }
+    }
     const pm = metrics.post_vp8 && metrics.post_vp8.metrics;
     if (pm) {
       const pb = pm.bench3.b_intercept;
@@ -253,18 +340,32 @@ async function saveRunInternal(payload) {
     verdict: String(payload.verdict || 'PASS').slice(0, 32),
     mask_present: detectObserved,
     notes: String(payload.notes || '').slice(0, 300),
+    vp8_profile: (metrics && metrics.vp8_profile) || vp8Profile,
+    liveness_status: pdfData ? pdfData.liveness.status : '-',
+    pdf_checks: pdfData ? pdfData.summary.score_text : '-',
+    cadence_6hz_db: cad6Hz,
+    mod5_ratio: mod5Str,
+    run_folder: folderName,
   };
   store.appendRow(row);
+  const mirroredDir = cfg.exportDir ? store.mirrorToExportDir(cfg.exportDir, folderName) : null;
+
   return {
     ok: true,
     row,
+    runDir: folderPath,
+    runFolder: folderName,
+    mirroredDir,
     analysis: {
       label,
+      runDir: folderPath,
+      runFolder: folderName,
       manifest: row,
       bench: metrics,
-      comparison: buildComparison(metrics, baseline),
-      oracle: bench.evaluateOracleVerdict(metrics, baseline),
+      comparison: oracleBundle.comparison,
+      oracle: oracleBundle.oracle,
       har: harData,
+      pdf: pdfData,
     },
   };
 }
@@ -380,6 +481,7 @@ app.whenReady().then(async () => {
     isPackaged: app.isPackaged,
     runsDir: store.runsDir,
     ffmpegPath: bench.getFfmpegPath(),
+    vp8Profiles: bench.VP8_PROFILES,
     settings: loadSettings(),
     proxy: proxy.getStatus(),
     tester: tester.getStatus(),
@@ -439,7 +541,8 @@ app.whenReady().then(async () => {
 
   ipcMain.handle('studio:armDump', async (_, { ip, sshKey, frames } = {}) => {
     const cfg = loadSettings();
-    return device.armDumpAsync(ip || cfg.ip, sshKey !== undefined ? sshKey : cfg.sshKey, frames || 60);
+    const prof = bench.VP8_PROFILES[cfg.vp8Profile] || bench.VP8_PROFILES.ingest;
+    return device.armDumpAsync(ip || cfg.ip, sshKey !== undefined ? sshKey : cfg.sshKey, frames || prof.frames || 155);
   });
 
   // Built-in Capture Proxy IPC
@@ -456,17 +559,18 @@ app.whenReady().then(async () => {
     await proxy.stop();
     return { ok: true, status: proxy.getStatus() };
   });
-  ipcMain.handle('studio:proxyStartCapture', async (_, { armDevDump = false } = {}) => {
+  ipcMain.handle('studio:proxyStartCapture', async (_, { armDevDump = false, vp8Profile } = {}) => {
     try {
       await ensureProxyListening();
       const status = proxy.beginRecording();
       const cfg = loadSettings();
+      const prof = bench.VP8_PROFILES[vp8Profile || cfg.vp8Profile] || bench.VP8_PROFILES.ingest;
       let deviceInfo = null;
       let armResult = null;
       if (cfg.ip) {
         deviceInfo = await device.probeDeviceAsync(cfg.ip, cfg.sshKey);
         if (armDevDump && deviceInfo.online && deviceInfo.has_dumper) {
-          armResult = await device.armDumpAsync(cfg.ip, cfg.sshKey, 60);
+          armResult = await device.armDumpAsync(cfg.ip, cfg.sshKey, prof.frames || 155);
         }
       }
       return { ok: true, status, device: deviceInfo, armResult };
@@ -477,17 +581,18 @@ app.whenReady().then(async () => {
 
   ipcMain.handle('studio:proxyStopAndAnalyze', async (_, payload = {}) => {
     const label = sanitizeLabel(payload.label);
-    const harDest = path.join(store.runsDir, `${label}.har`);
+    const runFolder = store.createRunFolder(label);
+    const harDest = path.join(runFolder.folderPath, 'capture.har');
     const cap = proxy.stopRecording(harDest);
     const hasTraffic = cap.stats.requests > 0 || cap.stats.wsFrames > 0;
-    if (!hasTraffic && !payload.harPath) {
-      // Keep empty HAR only if explicitly desired, otherwise remove empty stub
-      try { if (fs.existsSync(harDest)) fs.unlinkSync(harDest); } catch (_) {}
+    if (!hasTraffic && payload.harPath && fs.existsSync(payload.harPath)) {
+      fs.copyFileSync(payload.harPath, harDest);
     }
     const saved = await saveRunInternal({
       ...payload,
       label,
-      harPath: hasTraffic ? harDest : payload.harPath,
+      runFolder,
+      harPath: fs.existsSync(harDest) ? harDest : payload.harPath,
     });
     return { ...saved, captureStats: cap.stats, proxyStatus: proxy.getStatus() };
   });
@@ -503,6 +608,15 @@ app.whenReady().then(async () => {
     return { path: fp, name: path.basename(fp), size: fs.statSync(fp).size };
   });
 
+  ipcMain.handle('studio:pickDirectory', async (_, { title } = {}) => {
+    const r = await dialog.showOpenDialog(mainWin, {
+      title: title || 'Select Export / Workspace Folder',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (r.canceled || !r.filePaths.length) return null;
+    return { path: r.filePaths[0] };
+  });
+
   ipcMain.handle('studio:pickSshKey', async () => {
     const sshDir = path.join(os.homedir(), '.ssh');
     const r = await dialog.showOpenDialog(mainWin, {
@@ -516,6 +630,10 @@ app.whenReady().then(async () => {
   });
 
   ipcMain.handle('studio:openRunsDir', () => shell.openPath(store.runsDir));
+  ipcMain.handle('studio:openRunFolder', (_, label) => {
+    const runDir = label && LABEL_RE.test(String(label)) ? store.getRunDir(label) : null;
+    return shell.openPath(runDir || store.runsDir);
+  });
 
   ipcMain.handle('studio:exportFile', async (_, kind) => {
     const src = kind === 'md' ? store.mdPath : store.csvPath;
@@ -575,30 +693,169 @@ app.whenReady().then(async () => {
     return saveRunInternal(payload);
   });
 
-  ipcMain.handle('studio:analyzeRun', async (_, label) => {
-    if (!LABEL_RE.test(String(label || ''))) return { error: 'Invalid label' };
+  async function loadRunAnalysis(label) {
     const baseline = store.getBaseline();
     const manifest = store.findRow(label);
-    const jsonPath = path.join(store.runsDir, `${label}.json`);
-    const harPath = path.join(store.runsDir, `${label}.har`);
-    const binPath = path.join(store.runsDir, `${label}.bin`);
+    const paths = store.getRunFilePaths(label);
 
     let benchData = null;
-    if (fs.existsSync(jsonPath)) {
-      benchData = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
-    } else if (fs.existsSync(binPath)) {
-      benchData = await bench.benchDumpFileAsync(binPath, { baseline });
-      fs.writeFileSync(jsonPath, JSON.stringify(benchData, null, 2), 'utf8');
+    let pdfData = null;
+    if (paths.jsonPath && fs.existsSync(paths.jsonPath)) {
+      const parsed = JSON.parse(fs.readFileSync(paths.jsonPath, 'utf8'));
+      if (parsed && parsed.schema_version && ('bench' in parsed || 'vendor_pdf' in parsed)) {
+        benchData = parsed.bench || null;
+        pdfData = parsed.vendor_pdf || null;
+      } else if (parsed && parsed.bench1) {
+        benchData = parsed;
+      }
     }
-    const harData = fs.existsSync(harPath) ? har.analyzeHarFile(harPath) : null;
+    if (!benchData && paths.binPath && fs.existsSync(paths.binPath)) {
+      const cfg = loadSettings();
+      benchData = await bench.benchDumpFileAsync(paths.binPath, {
+        baseline,
+        profile: (manifest && manifest.vp8_profile) || cfg.vp8Profile || 'ingest',
+      });
+    }
+    if (!pdfData && paths.pdfPath && fs.existsSync(paths.pdfPath)) {
+      try { pdfData = pdfParser.parseVendorPdf(paths.pdfPath); } catch (_) {}
+    }
+    const harData = paths.harPath && fs.existsSync(paths.harPath) ? har.analyzeHarFile(paths.harPath) : null;
     return {
       label,
+      runDir: paths.runDir,
+      runFolder: paths.runDir ? path.basename(paths.runDir) : '',
       manifest,
       bench: benchData,
       comparison: buildComparison(benchData, baseline),
       oracle: bench.evaluateOracleVerdict(benchData, baseline),
       har: harData,
+      pdf: pdfData,
     };
+  }
+
+  ipcMain.handle('studio:analyzeRun', async (_, label) => {
+    if (!LABEL_RE.test(String(label || ''))) return { error: 'Invalid label' };
+    return loadRunAnalysis(label);
+  });
+
+  ipcMain.handle('studio:attachVendorPdf', async (_, { label, pdfPath } = {}) => {
+    if (!LABEL_RE.test(String(label || ''))) return { ok: false, error: 'Invalid run label.' };
+    if (!pdfPath || !fs.existsSync(pdfPath)) return { ok: false, error: 'PDF file not found.' };
+    const manifest = store.findRow(label);
+    if (!manifest) return { ok: false, error: `Run "${label}" not found.` };
+    try {
+      const { folderName, folderPath } = store.ensureRunDir(label);
+      const destPdf = path.join(folderPath, 'vendor_report.pdf');
+      if (path.resolve(pdfPath) !== path.resolve(destPdf)) {
+        fs.copyFileSync(pdfPath, destPdf);
+      }
+      const parsed = pdfParser.parseVendorPdf(destPdf);
+
+      // Update oracle.json inside run folder
+      const oraclePath = path.join(folderPath, 'oracle.json');
+      let bundle = null;
+      if (fs.existsSync(oraclePath)) {
+        try { bundle = JSON.parse(fs.readFileSync(oraclePath, 'utf8')); } catch (_) {}
+      }
+      if (!bundle || !bundle.schema_version) {
+        const baseline = store.getBaseline();
+        const existing = await loadRunAnalysis(label);
+        bundle = buildOracleBundle({
+          label,
+          runFolder: folderName,
+          vp8Profile: manifest.vp8_profile || 'ingest',
+          deviceInfo: null,
+          metrics: existing.bench,
+          baseline,
+          harData: existing.har,
+          pdfData: parsed,
+        });
+      } else {
+        bundle.vendor_pdf = parsed;
+      }
+      fs.writeFileSync(oraclePath, JSON.stringify(bundle, null, 2), 'utf8');
+
+      // Update manifest row with liveness verdict + 11-check pass count
+      const updatedRow = store.updateRow(label, {
+        liveness_status: parsed.liveness.status,
+        pdf_checks: parsed.summary.score_text,
+        run_folder: folderName,
+      });
+
+      const cfg = loadSettings();
+      if (cfg.exportDir) store.mirrorToExportDir(cfg.exportDir, folderName);
+
+      const analysis = await loadRunAnalysis(label);
+      return { ok: true, pdf: parsed, row: updatedRow, runDir: folderPath, analysis };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not parse Vendor PDF.' };
+    }
+  });
+
+  ipcMain.handle('studio:reanalyzeProfile', async (_, { label, profile } = {}) => {
+    if (!LABEL_RE.test(String(label || ''))) return { ok: false, error: 'Invalid run label.' };
+    const profId = profile === 'legacy' ? 'legacy' : 'ingest';
+    const paths = store.getRunFilePaths(label);
+    if (!paths.binPath || !fs.existsSync(paths.binPath)) {
+      return { ok: false, error: 'No NV12 dump (.bin) is stored for this run.' };
+    }
+    try {
+      const baseline = store.getBaseline();
+      const metrics = await bench.benchDumpFileAsync(paths.binPath, {
+        baseline,
+        profile: profId,
+        runVp8: true,
+      });
+      const { folderName, folderPath } = store.ensureRunDir(label);
+      const oraclePath = path.join(folderPath, 'oracle.json');
+      let existingBundle = null;
+      if (fs.existsSync(oraclePath)) {
+        try { existingBundle = JSON.parse(fs.readFileSync(oraclePath, 'utf8')); } catch (_) {}
+      }
+      const harData = paths.harPath && fs.existsSync(paths.harPath) ? har.analyzeHarFile(paths.harPath) : null;
+      const pdfData = existingBundle && existingBundle.vendor_pdf
+        ? existingBundle.vendor_pdf
+        : (paths.pdfPath && fs.existsSync(paths.pdfPath) ? pdfParser.parseVendorPdf(paths.pdfPath) : null);
+
+      const bundle = buildOracleBundle({
+        label,
+        runFolder: folderName,
+        vp8Profile: profId,
+        deviceInfo: existingBundle ? existingBundle.device : null,
+        metrics,
+        baseline,
+        harData,
+        pdfData,
+      });
+      fs.writeFileSync(oraclePath, JSON.stringify(bundle, null, 2), 'utf8');
+
+      const basePostB3 = baseline && baseline.post_vp8 && baseline.post_vp8.metrics && baseline.post_vp8.metrics.bench3
+        ? baseline.post_vp8.metrics.bench3.b_intercept
+        : null;
+      const pm = metrics.post_vp8 && metrics.post_vp8.metrics;
+      const patch = {
+        vp8_profile: profId,
+        pre_b3_int: metrics.bench3.b_intercept.toFixed(3),
+        cadence_6hz_db: metrics.bench2 && typeof metrics.bench2.mad_6hz_db === 'number'
+          ? `${metrics.bench2.mad_6hz_db >= 0 ? '+' : ''}${metrics.bench2.mad_6hz_db.toFixed(1)}dB` : '-',
+        mod5_ratio: metrics.bench2 && typeof metrics.bench2.mod5_min_ratio === 'number'
+          ? `${metrics.bench2.mod5_min_ratio.toFixed(2)}x` : '-',
+      };
+      if (pm) {
+        patch.post_b3_int = pm.bench3.b_intercept.toFixed(3);
+        if (basePostB3 && basePostB3 > 0) patch.post_b3_ratio = (pm.bench3.b_intercept / basePostB3).toFixed(2) + 'x';
+        patch.post_lag1 = (pm.bench4.lag1_corr_mean >= 0 ? '+' : '') + pm.bench4.lag1_corr_mean.toFixed(4);
+        patch.post_8x8_db = (pm.bench5.fft_8x8_peak_db >= 0 ? '+' : '') + pm.bench5.fft_8x8_peak_db.toFixed(2) + 'dB';
+      }
+      store.updateRow(label, patch);
+      const cfg = loadSettings();
+      if (cfg.exportDir) store.mirrorToExportDir(cfg.exportDir, folderName);
+
+      const analysis = await loadRunAnalysis(label);
+      return { ok: true, analysis };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not re-analyze with selected VP8 profile.' };
+    }
   });
 
   ipcMain.handle('studio:loadBaseline', () => {
@@ -608,11 +865,13 @@ app.whenReady().then(async () => {
       ok: true,
       kind: 'baseline',
       label: 'sensor_arm0 (iPhone 11 Real Camera)',
+      runDir: store.runsDir,
       manifest: store.findRow('sensor_arm0'),
       bench: baseline,
       comparison: buildComparison(baseline, baseline),
       oracle: bench.evaluateOracleVerdict(baseline, baseline),
       har: null,
+      pdf: null,
     };
   });
 
@@ -629,12 +888,19 @@ app.whenReady().then(async () => {
           label: path.basename(filePath),
         };
       }
+      if (ext === '.pdf') {
+        return {
+          ok: true,
+          kind: 'pdf',
+          pdf: pdfParser.parseVendorPdf(filePath),
+          label: path.basename(filePath),
+        };
+      }
       if (ext === '.bin') {
         const cfg = loadSettings();
         const b = await bench.benchDumpFileAsync(filePath, {
           baseline,
-          targetSize: parseSize(cfg.size),
-          bitrate: cfg.vp8Bitrate,
+          profile: cfg.vp8Profile || 'ingest',
         });
         return {
           ok: true,
@@ -646,20 +912,23 @@ app.whenReady().then(async () => {
         };
       }
       if (ext === '.json') {
-        const b = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        const rawObj = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        const b = rawObj && rawObj.schema_version && rawObj.bench ? rawObj.bench : rawObj;
+        const pdf = rawObj && rawObj.schema_version && rawObj.vendor_pdf ? rawObj.vendor_pdf : null;
         return {
           ok: true,
           kind: 'json',
-          bench: b,
-          comparison: buildComparison(b, baseline),
-          oracle: bench.evaluateOracleVerdict(b, baseline),
-          label: path.basename(filePath),
+          bench: b && b.bench1 ? b : null,
+          comparison: b && b.bench1 ? buildComparison(b, baseline) : null,
+          oracle: b && b.bench1 ? bench.evaluateOracleVerdict(b, baseline) : null,
+          pdf,
+          label: (rawObj && rawObj.label) || path.basename(filePath),
         };
       }
     } catch (e) {
       return { ok: false, error: e.message || 'Could not parse file.' };
     }
-    return { ok: false, error: 'Unsupported file type. Drop a .bin, .har, or .json file.' };
+    return { ok: false, error: 'Unsupported file type. Drop a .bin, .har, .pdf, or .json file.' };
   });
 
   // Auto-updater IPC

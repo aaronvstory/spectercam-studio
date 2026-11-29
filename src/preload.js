@@ -33,8 +33,10 @@ contextBridge.exposeInMainWorld('studio', {
 
   // Files & Runs
   pickFile: (opts) => ipcRenderer.invoke('studio:pickFile', opts),
+  pickDirectory: (opts) => ipcRenderer.invoke('studio:pickDirectory', opts),
   pickSshKey: () => ipcRenderer.invoke('studio:pickSshKey'),
   openRunsDir: () => ipcRenderer.invoke('studio:openRunsDir'),
+  openRunFolder: (label) => ipcRenderer.invoke('studio:openRunFolder', label),
   exportFile: (kind) => ipcRenderer.invoke('studio:exportFile', kind),
   exportRedactedHar: (srcPath) => ipcRenderer.invoke('studio:exportRedactedHar', srcPath),
   listRuns: () => ipcRenderer.invoke('studio:listRuns'),
@@ -42,6 +44,8 @@ contextBridge.exposeInMainWorld('studio', {
   updateRun: (label, patch) => ipcRenderer.invoke('studio:updateRun', { label, patch }),
   deleteRun: (label) => ipcRenderer.invoke('studio:deleteRun', label),
   analyzeRun: (label) => ipcRenderer.invoke('studio:analyzeRun', label),
+  attachVendorPdf: (label, pdfPath) => ipcRenderer.invoke('studio:attachVendorPdf', { label, pdfPath }),
+  reanalyzeProfile: (label, profile) => ipcRenderer.invoke('studio:reanalyzeProfile', { label, profile }),
   loadBaseline: () => ipcRenderer.invoke('studio:loadBaseline'),
   importQuickAnalyze: (filePath) => ipcRenderer.invoke('studio:importQuickAnalyze', { filePath }),
   pathForFile: (file) => (webUtils && webUtils.getPathForFile ? webUtils.getPathForFile(file) : file.path),

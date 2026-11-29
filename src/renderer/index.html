@@ -14,7 +14,7 @@
     <div class="brand">
       <span class="brand-mark" data-icon="aperture" data-size="15"></span>
       <span class="brand-name">SpecterCam Studio</span>
-      <span class="brand-ver num" id="top_ver">v1.1.0</span>
+      <span class="brand-ver num" id="top_ver">v1.2.0</span>
     </div>
 
     <!-- Live Proxy Indicator Chip -->
@@ -94,7 +94,7 @@
 
       <div class="updater-box" id="updater_box">
         <div class="updater-row">
-          <span class="updater-ver num" id="side_ver">v1.1.0</span>
+          <span class="updater-ver num" id="side_ver">v1.2.0</span>
           <button class="link-btn" id="btn_check_update" type="button">Check for Updates</button>
         </div>
         <div class="updater-msg" id="updater_msg" hidden></div>
@@ -220,8 +220,12 @@
           <div class="panel">
             <div class="panel-head">
               <div>
-                <h2>Run Label, Verdict &amp; Optional Files</h2>
-                <p class="panel-sub">Stop &amp; Analyze automatically saves captured HAR traffic and opens Oracle Analysis.</p>
+                <h2>Run Folder, Verdict &amp; Optional Files</h2>
+                <p class="panel-sub">Stop &amp; Analyze writes a self-contained run folder (<code>capture.har</code> + <code>oracle.json</code> + <code>vendor_report.pdf</code>) and updates the manifest.</p>
+              </div>
+              <div class="seg-group" id="pick_vp8_profile" title="VP8 Oracle encoding profile">
+                <button class="seg-btn on" type="button" data-vp8="ingest">Ingest 480×640@30</button>
+                <button class="seg-btn" type="button" data-vp8="legacy">Legacy 640×480@15</button>
               </div>
             </div>
 
@@ -262,22 +266,30 @@
               </div>
             </div>
 
-            <div class="attach-row">
+            <div class="attach-row three-col">
               <div class="drop-mini" id="drop_bin" tabindex="0" role="button">
                 <span data-icon="upload" data-size="15"></span>
                 <div class="drop-mini-text">
-                  <b id="bin_title">Attach Local NV12 Dump (.bin)</b>
-                  <span id="bin_sub">Optional · drag file or click to browse</span>
+                  <b id="bin_title">Attach NV12 Dump (.bin)</b>
+                  <span id="bin_sub">Optional · drag or browse</span>
                 </div>
                 <button class="btn btn-ghost btn-icon btn-xs" id="clear_bin" type="button" hidden title="Remove file"><span data-icon="x" data-size="12"></span></button>
               </div>
               <div class="drop-mini" id="drop_har" tabindex="0" role="button">
                 <span data-icon="file" data-size="15"></span>
                 <div class="drop-mini-text">
-                  <b id="har_title">Attach Existing HAR (.har)</b>
-                  <span id="har_sub">Optional fallback · live proxy captures automatically</span>
+                  <b id="har_title">Attach HAR (.har)</b>
+                  <span id="har_sub">Optional · proxy captures live</span>
                 </div>
                 <button class="btn btn-ghost btn-icon btn-xs" id="clear_har" type="button" hidden title="Remove file"><span data-icon="x" data-size="12"></span></button>
+              </div>
+              <div class="drop-mini" id="drop_pdf" tabindex="0" role="button">
+                <span data-icon="shield" data-size="15"></span>
+                <div class="drop-mini-text">
+                  <b id="pdf_title">Attach Vendor PDF (.pdf)</b>
+                  <span id="pdf_sub">Optional · 11-check parser</span>
+                </div>
+                <button class="btn btn-ghost btn-icon btn-xs" id="clear_pdf" type="button" hidden title="Remove file"><span data-icon="x" data-size="12"></span></button>
               </div>
             </div>
 
@@ -316,7 +328,7 @@
               <label class="switch-row">
                 <input class="switch" type="checkbox" id="f_arm_dump">
                 <div>
-                  <span class="switch-title">Arm 60-frame NV12 dump on Start</span>
+                  <span class="switch-title" id="dump_strip_title">Arm 155-frame NV12 dump on Start</span>
                   <span class="switch-sub" id="dump_strip_hint">DEV build required for on-device NV12 dumps.</span>
                 </div>
               </label>
@@ -378,9 +390,20 @@
                 <button class="btn btn-ghost btn-icon btn-xs" id="btn_copy_tester_local" type="button" title="Copy Local URL"><span data-icon="copy" data-size="12"></span></button>
               </div>
 
+              <div class="tester-presets-strip">
+                <span class="lbl-sm">Hosted Mobile Presets</span>
+                <div class="tp-pills">
+                  <span class="tp-pill on">480×640 @ 30 (Ingest)</span>
+                  <span class="tp-pill">640×480 @ 15</span>
+                  <span class="tp-pill">720p @ 30</span>
+                  <span class="tp-pill">1080p @ 30</span>
+                  <span class="tp-pill">Auto / Max</span>
+                </div>
+              </div>
+
               <div class="tester-feats">
+                <div class="tfeat"><b>480×640 @ 30 Portrait Ingest</b><span>Default portrait ingest preset matching WebRTC liveness flows with live measured FPS.</span></div>
                 <div class="tfeat"><b>Front / Rear + Device Picker</b><span>Instant facingMode switching plus full enumerateDevices dropdown.</span></div>
-                <div class="tfeat"><b>Resolution &amp; FPS Presets</b><span>640×480 @ 15, 720p @ 30, 1080p @ 30, and Auto/Max with real-time measured FPS.</span></div>
                 <div class="tfeat"><b>Orientation &amp; Framing Grid</b><span>Crosshair, UP indicator, and corner markers to spot rotation or crop bugs in 1 second.</span></div>
                 <div class="tfeat"><b>Snap Frame &amp; 3s Clip Check</b><span>Verify still capture dimensions and MediaRecorder output right inside Safari.</span></div>
               </div>
@@ -423,7 +446,7 @@
           </button>
           <button class="btn btn-sm btn-primary" id="btn_browse_analyze" type="button">
             <span data-icon="upload" data-size="13"></span>
-            <span>Open .bin or .har</span>
+            <span>Open .bin, .har, or .pdf</span>
           </button>
         </div>
       </div>
@@ -433,8 +456,8 @@
         <div class="oracle-dropzone" id="oracle_dropzone" tabindex="0" role="button">
           <span class="dz-ico" data-icon="upload" data-size="18"></span>
           <div class="dz-copy">
-            <b>Drop an NV12 dump (.bin) or HAR archive (.har) here</b>
-            <span>Runs deterministic Pre-Encode + Post-VP8 pipeline checks or inspects WebSocket detect timelines</span>
+            <b>Drop an NV12 dump (.bin), HAR archive (.har), or Vendor PDF (.pdf) here</b>
+            <span>Runs Pre-Encode + Post-VP8 ratios, periodic-hold cadence, WebSocket detect timelines, or 11-check PDF parsing</span>
           </div>
         </div>
 
@@ -450,11 +473,39 @@
         </div>
       </div>
 
+      <!-- Run Folder & Vendor PDF Action Bar -->
+      <div class="run-folder-bar" id="run_folder_bar" hidden>
+        <div class="rfb-left">
+          <span class="rfb-ico" data-icon="folder" data-size="15"></span>
+          <div class="rfb-info">
+            <b class="num" id="rfb_name">—</b>
+            <span class="rfb-tags" id="rfb_tags"></span>
+          </div>
+        </div>
+        <div class="rfb-actions">
+          <div class="seg-group" id="ora_profile_switch" hidden title="Re-run VP8 roundtrip profile">
+            <button class="seg-btn on" type="button" data-ora-prof="ingest">Ingest 480×640@30 (936k)</button>
+            <button class="seg-btn" type="button" data-ora-prof="legacy">Legacy 640×480@15 (1000k)</button>
+          </div>
+          <button class="btn btn-sm" id="btn_open_run_folder" type="button">
+            <span data-icon="folder" data-size="13"></span>
+            <span>Open Run Folder</span>
+          </button>
+          <button class="btn btn-sm btn-primary" id="btn_attach_pdf" type="button">
+            <span data-icon="shield" data-size="13"></span>
+            <span id="btn_attach_pdf_lbl">Attach Vendor PDF</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Vendor PDF 11-Check & Liveness Readout Section -->
+      <div id="oracle_pdf_wrap" hidden></div>
+
       <!-- Empty state -->
       <div class="empty-card" id="analyze_empty" hidden>
         <span class="empty-ico" data-icon="activity" data-size="24"></span>
         <h3>No capture loaded yet</h3>
-        <p>Run a 1-click Live Capture, drop a <code>.bin</code> or <code>.har</code> file above, or load the bundled iPhone 11 sensor baseline.</p>
+        <p>Run a 1-click Live Capture, drop a <code>.bin</code>, <code>.har</code>, or <code>.pdf</code> file above, or load the bundled iPhone 11 sensor baseline.</p>
         <div class="empty-actions">
           <button class="btn btn-primary" id="btn_empty_sample" type="button">Load Sample Baseline</button>
           <button class="btn" id="btn_empty_browse" type="button">Browse File...</button>
@@ -493,15 +544,19 @@
 
           <div class="panel">
             <div class="panel-head">
-              <h2>Exact Metric Breakdown</h2>
+              <div>
+                <h2>Exact Metric Breakdown &amp; Ours/Sensor Ratios</h2>
+                <p class="panel-sub">Exact multiplicative ratios (×) and spectral deltas (Δ dB) on every pipeline metric.</p>
+              </div>
             </div>
             <div class="table-wrap">
-              <table class="data-table">
+              <table class="data-table compact">
                 <thead>
                   <tr>
                     <th>Metric</th>
-                    <th class="r">iPhone 11 Sensor</th>
+                    <th class="r">Sensor</th>
                     <th class="r" id="th_runA">Current</th>
+                    <th class="r">Ours / Sensor</th>
                     <th class="r" id="th_runB">Compare</th>
                   </tr>
                 </thead>
@@ -622,9 +677,10 @@
                 <th>Run Label</th>
                 <th>Build &amp; Mode</th>
                 <th>Verdict</th>
+                <th>Liveness / PDF</th>
                 <th class="r">Post-VP8 b3</th>
                 <th class="r">8×8 Peak</th>
-                <th class="r">HF Texture</th>
+                <th class="r">6Hz / mod5</th>
                 <th>Notes</th>
               </tr>
             </thead>
@@ -651,10 +707,14 @@
           <span data-icon="trash" data-size="13"></span>
           <span>Delete</span>
         </button>
+        <button class="btn btn-sm" id="btn_drawer_folder" type="button" title="Open run folder on disk">
+          <span data-icon="folder" data-size="13"></span>
+          <span>Folder</span>
+        </button>
         <div class="spacer"></div>
         <button class="btn btn-sm" id="btn_drawer_analyze" type="button">
           <span data-icon="activity" data-size="13"></span>
-          <span>Open in Analysis</span>
+          <span>Analysis</span>
         </button>
         <button class="btn btn-sm btn-primary" id="btn_drawer_save" type="button">Save Changes</button>
       </div>
@@ -708,28 +768,43 @@
       </div>
 
       <div class="set-group">
-        <div class="set-group-head">Capture Proxy &amp; Oracle Defaults</div>
-        <div class="set-body three-col">
-          <div class="field">
-            <label class="field-lbl" for="s_port">Proxy Port</label>
-            <input class="inp num" type="number" id="s_port" min="1024" max="65535" value="8888">
+        <div class="set-group-head">Capture Proxy, VP8 Profile &amp; Run Folder Export</div>
+        <div class="set-body">
+          <div class="three-col">
+            <div class="field">
+              <label class="field-lbl" for="s_port">Proxy Port</label>
+              <input class="inp num" type="number" id="s_port" min="1024" max="65535" value="8888">
+            </div>
+            <div class="field">
+              <label class="field-lbl" for="s_profile">VP8 Oracle Profile</label>
+              <select class="inp sel" id="s_profile">
+                <option value="ingest">Ingest (480×640 @ 30, 936k, 155f)</option>
+                <option value="legacy">Legacy (640×480 @ 15, 1000k, 60f)</option>
+                <option value="auto">Auto-detect from dump</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-lbl" for="s_size">Frame Geometry</label>
+              <select class="inp sel" id="s_size">
+                <option value="480x640">480 × 640 (Portrait Ingest)</option>
+                <option value="640x480">640 × 480 (Legacy)</option>
+                <option value="1280x720">1280 × 720</option>
+              </select>
+            </div>
           </div>
+
           <div class="field">
-            <label class="field-lbl" for="s_bitrate">VP8 Bitrate</label>
-            <select class="inp sel" id="s_bitrate">
-              <option value="500k">500 kbps</option>
-              <option value="1000k">1000 kbps (Default)</option>
-              <option value="1500k">1500 kbps</option>
-              <option value="2000k">2000 kbps</option>
-            </select>
+            <label class="field-lbl" for="s_export_dir">Workspace / Export Runs Directory (Optional Mirror)</label>
+            <div class="input-with-btn">
+              <input class="inp num" type="text" id="s_export_dir" placeholder="Default: Studio appData/runs (set a folder to mirror run folders + manifest)">
+              <button class="btn btn-sm" id="btn_browse_export_dir" type="button">
+                <span data-icon="folder" data-size="13"></span>
+                <span>Browse...</span>
+              </button>
+            </div>
+            <span class="field-hint">Every Stop &amp; Analyze writes <code>capture.har</code>, <code>oracle.json</code>, and <code>vendor_report.pdf</code> to its run folder and mirrors here when set.</span>
           </div>
-          <div class="field">
-            <label class="field-lbl" for="s_size">Frame Geometry</label>
-            <select class="inp sel" id="s_size">
-              <option value="640x480">640 × 480</option>
-              <option value="1280x720">1280 × 720</option>
-            </select>
-          </div>
+          <input type="hidden" id="s_bitrate" value="936k">
         </div>
       </div>
 
@@ -737,7 +812,7 @@
         <div class="set-group-head">Software Updates</div>
         <div class="set-body update-modal-row">
           <div>
-            <b id="modal_upd_ver">SpecterCam Studio v1.1.0</b>
+            <b id="modal_upd_ver">SpecterCam Studio v1.2.0</b>
             <div class="field-hint" id="modal_upd_status">Checks GitHub Releases (aaronvstory/spectercam-studio) with staged Restart &amp; Update.</div>
           </div>
           <div class="update-modal-btns">

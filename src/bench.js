@@ -24,6 +24,81 @@ const PRIM_MAP = { 0: 'none', 1: 'ITU_R_709_2', 2: 'SMPTE_C', 3: 'P3_D65', 4: 'I
 const XFER_MAP = { 0: 'none', 1: 'ITU_R_709_2', 2: 'sRGB', 3: 'HLG', 4: 'PQ', 99: 'other' };
 const MTX_MAP  = { 0: 'none', 1: 'ITU_R_709_2', 2: 'ITU_R_601_4', 3: 'ITU_R_2020', 99: 'other' };
 
+const VP8_PROFILES = {
+  ingest: {
+    id: 'ingest',
+    label: 'Ingest (480×640 @ 30, 936k, 155 frames)',
+    shortLabel: 'Ingest 480×640@30 · 936k',
+    width: 480,
+    height: 640,
+    fps: 30,
+    bitrate: '936k',
+    frames: 155,
+  },
+  legacy: {
+    id: 'legacy',
+    label: 'Legacy (640×480 @ 15, 1000k, 60 frames)',
+    shortLabel: 'Legacy 640×480@15 · 1000k',
+    width: 640,
+    height: 480,
+    fps: 15,
+    bitrate: '1000k',
+    frames: 60,
+  },
+};
+
+function resolveVp8Profile(opts = {}, frames = null) {
+  const reqProfile = typeof opts.profile === 'string' ? opts.profile.toLowerCase() : '';
+  if (reqProfile === 'ingest' || reqProfile === 'legacy') {
+    const p = VP8_PROFILES[reqProfile];
+    let targetSize = opts.targetSize || null;
+    if (!targetSize && Array.isArray(frames) && frames.length) {
+      const exact = frames.some((f) => f.w === p.width && f.h === p.height);
+      if (exact) targetSize = [p.width, p.height];
+    }
+    return {
+      profile: p.id,
+      profileLabel: p.label,
+      bitrate: opts.bitrate || p.bitrate,
+      fps: opts.fps > 0 ? opts.fps : p.fps,
+      maxFrames: opts.maxFrames > 0 ? opts.maxFrames : p.frames,
+      targetSize,
+    };
+  }
+  // Auto-detect profile from frame geometry & cadence when not explicitly pinned
+  if (reqProfile === 'auto' && Array.isArray(frames) && frames.length) {
+    const matched = selectGeometry(frames, opts.targetSize || null);
+    if (matched.length) {
+      const f0 = matched[0];
+      const dpts = [];
+      for (let i = 1; i < matched.length; i++) {
+        if (matched[i].pts_ns > matched[i - 1].pts_ns && matched[i - 1].pts_ns > 0) {
+          dpts.push((matched[i].pts_ns - matched[i - 1].pts_ns) / 1e6);
+        }
+      }
+      const autoFps = dpts.length ? Math.round(1000 / Math.max(1, median(dpts))) : 0;
+      const isIngest = (f0.w === 480 && f0.h === 640) || autoFps >= 24 || matched.length >= 100;
+      const p = isIngest ? VP8_PROFILES.ingest : VP8_PROFILES.legacy;
+      return {
+        profile: p.id,
+        profileLabel: p.label,
+        bitrate: opts.bitrate || p.bitrate,
+        fps: opts.fps > 0 ? opts.fps : p.fps,
+        maxFrames: opts.maxFrames > 0 ? opts.maxFrames : p.frames,
+        targetSize: opts.targetSize || [f0.w, f0.h],
+      };
+    }
+  }
+  return {
+    profile: opts.bitrate === '936k' ? 'ingest' : 'legacy',
+    profileLabel: opts.bitrate === '936k' ? VP8_PROFILES.ingest.label : VP8_PROFILES.legacy.label,
+    bitrate: opts.bitrate || '1000k',
+    fps: opts.fps || 0,
+    maxFrames: opts.maxFrames || 0,
+    targetSize: opts.targetSize || null,
+  };
+}
+
 function fourccStr(v) {
   const chars = [ (v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff ];
   return chars.map(c => (c >= 32 && c < 127 ? String.fromCharCode(c) : '?')).join('');
@@ -192,7 +267,8 @@ function computePsd2d(patch, sz) {
 function selectGeometry(frames, targetSize) {
   if (!frames.length) return [];
   if (targetSize) {
-    return frames.filter(f => f.w === targetSize[0] && f.h === targetSize[1]);
+    const exact = frames.filter(f => f.w === targetSize[0] && f.h === targetSize[1]);
+    if (exact.length) return exact;
   }
   const counts = new Map();
   for (const f of frames) {
@@ -205,6 +281,121 @@ function selectGeometry(frames, targetSize) {
   }
   const [bw, bh] = bestKey.split('x').map(Number);
   return frames.filter(f => f.w === bw && f.h === bh);
+}
+
+// 4x4 block-mean downsampling to suppress independent per-pixel grain when
+// detecting 24->30 sample-and-hold cadence duplicates.
+function blockMean4x4(y, W, H) {
+  const bw = W >> 2;
+  const bh = H >> 2;
+  if (bw < 2 || bh < 2) return null;
+  const out = new Float32Array(bw * bh);
+  for (let br = 0; br < bh; br++) {
+    const y0 = br << 2;
+    const dstRow = br * bw;
+    for (let bc = 0; bc < bw; bc++) {
+      const x0 = bc << 2;
+      let sum = 0;
+      for (let r = 0; r < 4; r++) {
+        const row = (y0 + r) * W + x0;
+        sum += y[row] + y[row + 1] + y[row + 2] + y[row + 3];
+      }
+      out[dstRow + bc] = sum * 0.0625;
+    }
+  }
+  return out;
+}
+
+// Periodic-hold cadence metrics matching pipe_bench.py:
+// catches 24->30 sample-and-hold duplicates (period-5 / 6 Hz dip in adjacent-frame MAD)
+// even when synthetic or sensor grain makes zero_diff_frames === 0.
+function computePeriodicHoldMetrics(adjMads, smoothMads, effFps) {
+  const seq = (smoothMads && smoothMads.length === adjMads.length) ? smoothMads : adjMads;
+  const M = seq.length;
+  if (M < 5) {
+    return {
+      mad_6hz_db: 0,
+      mod5_min_ratio: 1.0,
+      hold_dup_frames: 0,
+      periodic_hold_detected: false,
+    };
+  }
+
+  // 1) mod5_min_ratio: lowest mod-5 phase median divided by median of the other 4 phases
+  let mod5MinRatio = 1.0;
+  if (M >= 10) {
+    const phaseMeds = [];
+    for (let r = 0; r < 5; r++) {
+      const vals = [];
+      for (let i = r; i < M; i += 5) vals.push(seq[i]);
+      phaseMeds.push(median(vals));
+    }
+    const sorted = phaseMeds.slice().sort((a, b) => a - b);
+    const otherMed = median(sorted.slice(1));
+    mod5MinRatio = otherMed > 1e-6 ? Number((sorted[0] / otherMed).toFixed(4)) : 1.0;
+  }
+
+  // 2) mad_6hz_db: 1D Hann-windowed DFT peak near 6 Hz (period-5 at 30 fps) vs median spectrum floor
+  let mad6HzDb = 0;
+  const fs = effFps > 0 ? effFps : 30;
+  if (M >= 15 && fs >= 14) {
+    const mu = mean(seq);
+    const win = new Float64Array(M);
+    for (let n = 0; n < M; n++) {
+      const h = 0.5 * (1 - Math.cos((2 * Math.PI * n) / (M - 1)));
+      win[n] = (seq[n] - mu) * h;
+    }
+    const dftPowerAtNormFreq = (normFreq) => {
+      let re = 0, im = 0;
+      const w = -2 * Math.PI * normFreq;
+      for (let n = 0; n < M; n++) {
+        const ang = w * n;
+        re += win[n] * Math.cos(ang);
+        im += win[n] * Math.sin(ang);
+      }
+      return re * re + im * im;
+    };
+    const half = Math.floor(M / 2);
+    const targetNorm = Math.min(0.49, 6.0 / fs);
+    let peak6 = dftPowerAtNormFreq(targetNorm);
+    const bg = [];
+    for (let k = 1; k <= half; k++) {
+      const fHz = (k * fs) / M;
+      const pwr = dftPowerAtNormFreq(k / M);
+      if (Math.abs(fHz - 6.0) <= 0.75) {
+        if (pwr > peak6) peak6 = pwr;
+      } else if (Math.abs(fHz - 12.0) > 1.0 && Math.abs(fHz - 6.0) > 1.2) {
+        bg.push(pwr);
+      }
+    }
+    const bgMed = bg.length ? median(bg) : 0;
+    if (bgMed > 1e-12) {
+      mad6HzDb = Number((10 * Math.log10((peak6 + 1e-12) / (bgMed + 1e-12))).toFixed(2));
+    }
+  }
+
+  // 3) hold_dup_frames: transitions whose denoised MAD drops far below moving median (or raw zero-diff)
+  const medS = median(seq);
+  let holdDupFrames = 0;
+  for (let i = 0; i < M; i++) {
+    if (adjMads[i] === 0.0) {
+      holdDupFrames++;
+    } else if (medS > 0.30 && seq[i] < 0.55 * medS) {
+      holdDupFrames++;
+    }
+  }
+
+  const periodicHoldDetected = Boolean(
+    M >= 15 &&
+    ((mad6HzDb >= 6.0 && mod5MinRatio <= 0.78) || (mod5MinRatio <= 0.65 && holdDupFrames >= 3))
+  );
+
+  return {
+    mad_6hz_db: mad6HzDb,
+    mod5_min_ratio: mod5MinRatio,
+    hold_dup_frames: holdDupFrames,
+    periodic_hold_detected: periodicHoldDetected,
+  };
 }
 
 function boxBlur3x3(y, W, H) {
@@ -269,9 +460,10 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
     b1.match_baseline = (b1.fourcc === bb.fourcc && b1.prim === bb.prim && b1.xfer === bb.xfer && b1.mtx === bb.mtx);
   }
 
-  // Bench 2: Cadence
-  const dPts = [], dEmit = [], adjMads = [];
+  // Bench 2: Cadence + periodic-hold detection (24->30 sample-and-hold even under grain)
+  const dPts = [], dEmit = [], adjMads = [], smoothMads = [];
   let zeroDups = 0;
+  let prevBlk = blockMean4x4(frames[0].y, W, H);
   for (let i = 1; i < frames.length; i++) {
     if (frames[i].pts_ns > 0 && frames[i - 1].pts_ns > 0) {
       dPts.push((frames[i].pts_ns - frames[i - 1].pts_ns) / 1e6);
@@ -285,12 +477,24 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
     const mad = sumAbs / y1.length;
     adjMads.push(mad);
     if (mad === 0.0) zeroDups++;
+
+    const curBlk = blockMean4x4(y2, W, H);
+    if (prevBlk && curBlk && prevBlk.length === curBlk.length) {
+      let sAbs = 0;
+      for (let p = 0; p < curBlk.length; p++) sAbs += Math.abs(curBlk[p] - prevBlk[p]);
+      smoothMads.push(sAbs / curBlk.length);
+    } else {
+      smoothMads.push(mad);
+    }
+    prevBlk = curBlk;
   }
   const medMad = adjMads.length ? median(adjMads) : 0;
   const maxMad = adjMads.length ? Math.max(...adjMads) : 0;
   const maxRatio = medMad > 1e-6 ? (maxMad / medMad) : 0;
   const dPtsMean = mean(dPts);
   const dPtsStd = stddev(dPts, dPtsMean);
+  const effFps = dPtsMean > 0 ? (1000 / dPtsMean) : 30;
+  const hold = computePeriodicHoldMetrics(adjMads, smoothMads, effFps);
   const b2 = {
     d_pts_mean_ms: dPtsMean,
     d_pts_std_ms: dPtsStd,
@@ -299,7 +503,11 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
     zero_diff_frames: zeroDups,
     adj_mad_median: medMad,
     adj_mad_max_ratio: maxRatio,
-    pass: Boolean(adjMads.length > 0 && zeroDups === 0),
+    mad_6hz_db: hold.mad_6hz_db,
+    mod5_min_ratio: hold.mod5_min_ratio,
+    hold_dup_frames: hold.hold_dup_frames,
+    periodic_hold_detected: hold.periodic_hold_detected,
+    pass: Boolean(adjMads.length > 0 && zeroDups === 0 && !hold.periodic_hold_detected),
   };
 
   // Bench 3 & 4: High-pass residual sigma^2(mu) using 16x16 denoised-Sobel smooth blocks (matches pipe_bench.py)
@@ -568,9 +776,12 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
   return { bench1: b1, bench2: b2, bench3: b3, bench4: b4, bench5: b5 };
 }
 
-function vp8Roundtrip(rawFrames, { bitrate = '1000k', fps = 0, targetSize = null } = {}) {
-  const matched = selectGeometry(rawFrames, targetSize);
+function vp8Roundtrip(rawFrames, { bitrate = '1000k', fps = 0, targetSize = null, maxFrames = 0 } = {}) {
+  let matched = selectGeometry(rawFrames, targetSize);
   if (!matched.length) return { frames: [], error: 'No frames matched geometry' };
+  if (maxFrames > 0 && matched.length > maxFrames) {
+    matched = matched.slice(0, maxFrames);
+  }
   const w = matched[0].w, h = matched[0].h;
   if ((w & 1) || (h & 1)) return { frames: [], error: `Odd dimensions ${w}x${h}` };
 
@@ -628,18 +839,28 @@ function vp8Roundtrip(rawFrames, { bitrate = '1000k', fps = 0, targetSize = null
   }
 }
 
-function benchDumpFile(dumpPath, { baseline = null, targetSize = [640, 480], bitrate = '1000k', fps = 0, runVp8 = true } = {}) {
+function benchDumpFile(dumpPath, opts = {}) {
+  const { baseline = null, runVp8 = true } = opts;
   const frames = loadFrames(dumpPath);
-  const pre = analyzeFrames(frames, baseline, targetSize);
-  const out = { ...pre };
+  const prof = resolveVp8Profile(opts, frames);
+  const pre = analyzeFrames(frames, baseline, prof.targetSize);
+  const out = { ...pre, vp8_profile: prof.profile, vp8_profile_label: prof.profileLabel };
   if (runVp8) {
-    const rt = vp8Roundtrip(frames, { bitrate, fps, targetSize });
+    const rt = vp8Roundtrip(frames, {
+      bitrate: prof.bitrate,
+      fps: prof.fps,
+      targetSize: prof.targetSize,
+      maxFrames: prof.maxFrames,
+    });
     if (rt.frames.length) {
       const basePost = (baseline && baseline.post_vp8 && baseline.post_vp8.metrics) || baseline;
       out.post_vp8 = {
-        bitrate,
+        profile: prof.profile,
+        profile_label: prof.profileLabel,
+        bitrate: prof.bitrate,
         fps: rt.fps,
-        metrics: analyzeFrames(rt.frames, basePost, targetSize),
+        frames: rt.frames.length,
+        metrics: analyzeFrames(rt.frames, basePost, prof.targetSize),
       };
     } else if (rt.error) {
       out.vp8_error = rt.error;
@@ -673,9 +894,12 @@ function spawnFfmpegAsync(ff, args, inputBuf) {
   });
 }
 
-async function vp8RoundtripAsync(rawFrames, { bitrate = '1000k', fps = 0, targetSize = null } = {}) {
-  const matched = selectGeometry(rawFrames, targetSize);
+async function vp8RoundtripAsync(rawFrames, { bitrate = '1000k', fps = 0, targetSize = null, maxFrames = 0 } = {}) {
+  let matched = selectGeometry(rawFrames, targetSize);
   if (!matched.length) return { frames: [], error: 'No frames matched geometry' };
+  if (maxFrames > 0 && matched.length > maxFrames) {
+    matched = matched.slice(0, maxFrames);
+  }
   const w = matched[0].w, h = matched[0].h;
   if ((w & 1) || (h & 1)) return { frames: [], error: `Odd dimensions ${w}x${h}` };
 
@@ -732,24 +956,108 @@ async function vp8RoundtripAsync(rawFrames, { bitrate = '1000k', fps = 0, target
   }
 }
 
-async function benchDumpFileAsync(dumpPath, { baseline = null, targetSize = [640, 480], bitrate = '1000k', fps = 0, runVp8 = true } = {}) {
+async function benchDumpFileAsync(dumpPath, opts = {}) {
+  const { baseline = null, runVp8 = true } = opts;
   const frames = loadFrames(dumpPath);
-  const pre = analyzeFrames(frames, baseline, targetSize);
-  const out = { ...pre };
+  const prof = resolveVp8Profile(opts, frames);
+  const pre = analyzeFrames(frames, baseline, prof.targetSize);
+  const out = { ...pre, vp8_profile: prof.profile, vp8_profile_label: prof.profileLabel };
   if (runVp8) {
-    const rt = await vp8RoundtripAsync(frames, { bitrate, fps, targetSize });
+    const rt = await vp8RoundtripAsync(frames, {
+      bitrate: prof.bitrate,
+      fps: prof.fps,
+      targetSize: prof.targetSize,
+      maxFrames: prof.maxFrames,
+    });
     if (rt.frames.length) {
       const basePost = (baseline && baseline.post_vp8 && baseline.post_vp8.metrics) || baseline;
       out.post_vp8 = {
-        bitrate,
+        profile: prof.profile,
+        profile_label: prof.profileLabel,
+        bitrate: prof.bitrate,
         fps: rt.fps,
-        metrics: analyzeFrames(rt.frames, basePost, targetSize),
+        frames: rt.frames.length,
+        metrics: analyzeFrames(rt.frames, basePost, prof.targetSize),
       };
     } else if (rt.error) {
       out.vp8_error = rt.error;
     }
   }
   return out;
+}
+
+// Compute exact Ours/Sensor ratios and deltas on EVERY metric for the Oracle breakdown table and JSON export.
+function computeMetricRatios(benchData, baseline) {
+  if (!benchData) return [];
+  const basePost = baseline && baseline.post_vp8 && baseline.post_vp8.metrics;
+  const oursPost = benchData.post_vp8 && benchData.post_vp8.metrics;
+
+  const num = (v) => (typeof v === 'number' && !Number.isNaN(v) ? v : null);
+  const makeRatioRow = (key, label, sensor, ours, { digits = 3, unit = '', mode = 'ratio' } = {}) => {
+    const s = num(sensor);
+    const o = num(ours);
+    let ratio = null;
+    let delta = null;
+    let ratioText = '—';
+    let deltaText = '—';
+
+    if (s !== null && o !== null) {
+      delta = Number((o - s).toFixed(digits));
+      deltaText = `${delta >= 0 ? '+' : ''}${delta.toFixed(digits)}${unit ? ' ' + unit : ''}`;
+      if (mode === 'db') {
+        ratioText = `Δ ${delta >= 0 ? '+' : ''}${delta.toFixed(2)} dB`;
+      } else if (Math.abs(s) > 1e-6) {
+        const rawRatio = Number((o / s).toFixed(3));
+        ratio = Math.abs(rawRatio) < 0.0005 ? 0 : rawRatio;
+        ratioText = `${ratio.toFixed(2)}×`;
+      } else {
+        ratioText = `Δ ${delta >= 0 ? '+' : ''}${delta.toFixed(digits)}`;
+      }
+    } else if (o !== null && mode === 'db') {
+      ratioText = `${o >= 0 ? '+' : ''}${o.toFixed(2)} dB`;
+    } else if (o !== null && mode === 'raw') {
+      ratioText = `${o.toFixed(digits)}${unit ? ' ' + unit : ''}`;
+    }
+
+    return {
+      key,
+      label,
+      sensor: s,
+      ours: o,
+      ratio,
+      ratioText,
+      delta,
+      deltaText,
+      digits,
+      unit,
+      mode,
+    };
+  };
+
+  const b2 = benchData.bench2 || {};
+  const b3 = benchData.bench3 || {};
+  const b4 = benchData.bench4 || {};
+  const b5 = benchData.bench5 || {};
+  const baseB2 = (baseline && baseline.bench2) || {};
+  const baseB3 = (baseline && baseline.bench3) || {};
+  const baseB4 = (baseline && baseline.bench4) || {};
+  const baseB5 = (baseline && baseline.bench5) || {};
+
+  return [
+    makeRatioRow('pre_b3_int', 'Pre-Encode Grain (b3)', baseB3.b_intercept, b3.b_intercept, { digits: 3 }),
+    makeRatioRow('post_b3_int', 'Post-VP8 Grain (b3)', basePost && basePost.bench3 && basePost.bench3.b_intercept, oursPost && oursPost.bench3 && oursPost.bench3.b_intercept, { digits: 3 }),
+    makeRatioRow('pre_lag1', 'Pre-Encode Lag-1', baseB4.lag1_corr_mean, b4.lag1_corr_mean, { digits: 4 }),
+    makeRatioRow('post_lag1', 'Post-VP8 Lag-1', basePost && basePost.bench4 && basePost.bench4.lag1_corr_mean, oursPost && oursPost.bench4 && oursPost.bench4.lag1_corr_mean, { digits: 4 }),
+    makeRatioRow('pre_8x8_db', 'Pre-Encode 8×8 FFT', baseB5.fft_8x8_peak_db, b5.fft_8x8_peak_db, { digits: 2, unit: 'dB', mode: 'db' }),
+    makeRatioRow('post_8x8_db', 'Post-VP8 8×8 FFT', basePost && basePost.bench5 && basePost.bench5.fft_8x8_peak_db, oursPost && oursPost.bench5 && oursPost.bench5.fft_8x8_peak_db, { digits: 2, unit: 'dB', mode: 'db' }),
+    makeRatioRow('pre_hf_lap', 'Pre HF Sharpness (LapVar)', baseB5.hf_lap_var, b5.hf_lap_var, { digits: 1 }),
+    makeRatioRow('post_hf_lap', 'Post-VP8 HF Sharpness (LapVar)', basePost && basePost.bench5 && basePost.bench5.hf_lap_var, oursPost && oursPost.bench5 && oursPost.bench5.hf_lap_var, { digits: 1 }),
+    makeRatioRow('pre_hf_hp', 'Pre HF Residual Energy', baseB5.hf_hp_energy, b5.hf_hp_energy, { digits: 2 }),
+    makeRatioRow('post_hf_hp', 'Post-VP8 HF Residual Energy', basePost && basePost.bench5 && basePost.bench5.hf_hp_energy, oursPost && oursPost.bench5 && oursPost.bench5.hf_hp_energy, { digits: 2 }),
+    makeRatioRow('d_pts_mean_ms', 'Frame Interval (dPTS)', baseB2.d_pts_mean_ms, b2.d_pts_mean_ms, { digits: 2, unit: 'ms' }),
+    makeRatioRow('mad_6hz_db', 'Cadence 6 Hz Hold Peak', baseB2.mad_6hz_db != null ? baseB2.mad_6hz_db : 0, b2.mad_6hz_db != null ? b2.mad_6hz_db : 0, { digits: 2, unit: 'dB', mode: 'db' }),
+    makeRatioRow('mod5_min_ratio', 'Cadence mod-5 Min Ratio', baseB2.mod5_min_ratio != null ? baseB2.mod5_min_ratio : 1.0, b2.mod5_min_ratio != null ? b2.mod5_min_ratio : 1.0, { digits: 3 }),
+  ];
 }
 
 // Plain-English 5-check oracle summary for UI display and quick diagnostics.
@@ -766,7 +1074,11 @@ function evaluateOracleVerdict(benchData, baseline) {
   const baseB1 = (baseline && baseline.bench1) || { fourcc: '420v', prim: 'ITU_R_709_2', xfer: 'ITU_R_709_2', mtx: 'ITU_R_601_4' };
   const fmtOk = b1.fourcc === baseB1.fourcc && b1.prim === baseB1.prim && b1.xfer === baseB1.xfer && b1.mtx === baseB1.mtx;
 
-  const cadOk = Boolean(b2.pass && (b2.zero_diff_frames || 0) === 0);
+  const periodicHold = Boolean(b2.periodic_hold_detected);
+  const cadOk = Boolean(b2.pass && (b2.zero_diff_frames || 0) === 0 && !periodicHold);
+
+  const ratios = computeMetricRatios(benchData, baseline);
+  const ratioMap = Object.fromEntries(ratios.map((r) => [r.key, r]));
 
   const postB3 = pm && pm.bench3 ? pm.bench3.b_intercept : null;
   const basePostB3 = basePost && basePost.bench3 ? basePost.bench3.b_intercept : null;
@@ -794,12 +1106,17 @@ function evaluateOracleVerdict(benchData, baseline) {
   if (typeof post8x8 === 'number' && post8x8 > 3.0) blockStatus = 'fail';
   else if (hfRatio !== null && hfRatio < 0.55) blockStatus = 'warn';
 
+  const mad6Hz = typeof b2.mad_6hz_db === 'number' ? b2.mad_6hz_db : 0;
+  const mod5Ratio = typeof b2.mod5_min_ratio === 'number' ? b2.mod5_min_ratio : 1.0;
+  const holdDups = b2.hold_dup_frames || 0;
+
   const checks = [
     {
       id: 'format',
       title: 'Format & Color',
       status: fmtOk ? 'pass' : 'fail',
       value: `${b1.fourcc} · ${b1.w}×${b1.h}`,
+      ratioText: fmtOk ? '1.00× match' : 'Mismatch',
       sub: `${b1.prim.replace('ITU_R_', 'Rec.')} / ${b1.mtx.replace('ITU_R_', 'BT.')}`,
       baseline: `${baseB1.fourcc} · ${baseB1.prim.replace('ITU_R_', 'Rec.')} / ${baseB1.mtx.replace('ITU_R_', 'BT.')}`,
       explain: fmtOk
@@ -811,17 +1128,21 @@ function evaluateOracleVerdict(benchData, baseline) {
       title: 'Frame Cadence',
       status: cadOk ? 'pass' : 'fail',
       value: `${(b2.d_pts_mean_ms || 0).toFixed(1)} ms`,
-      sub: `${b2.zero_diff_frames || 0} frozen · ${b1.frames} frames`,
-      baseline: baseline && baseline.bench2 ? `${baseline.bench2.d_pts_mean_ms.toFixed(1)} ms · 0 frozen` : '66.7 ms · 0 frozen',
+      ratioText: `mod5 ${mod5Ratio.toFixed(2)}× · 6Hz ${mad6Hz >= 0 ? '+' : ''}${mad6Hz.toFixed(1)} dB`,
+      sub: `${b2.zero_diff_frames || 0} zero · ${holdDups} hold · ${b1.frames} frames`,
+      baseline: baseline && baseline.bench2 ? `${baseline.bench2.d_pts_mean_ms.toFixed(1)} ms · mod5 ~1.00 · 0 hold` : '33.3/66.7 ms · 0 hold',
       explain: cadOk
-        ? 'Frames advance smoothly with no duplicate or frozen frames.'
-        : `Detected ${b2.zero_diff_frames || 0} frozen duplicate frames in the capture.`,
+        ? 'Frames advance smoothly with no frozen frames or 24→30 periodic hold cadence.'
+        : (periodicHold
+          ? `Periodic 24→30 sample-and-hold cadence detected (6 Hz ${mad6Hz.toFixed(1)} dB, mod-5 ${mod5Ratio.toFixed(2)}×, ${holdDups} hold dups).`
+          : `Detected ${b2.zero_diff_frames || 0} frozen duplicate frames in the capture.`),
     },
     {
       id: 'grain',
       title: 'Grain Variance (VP8)',
       status: grainStatus,
       value: postB3 !== null ? postB3.toFixed(3) : (b3.b_intercept || 0).toFixed(3),
+      ratioText: ratioMap.post_b3_int ? ratioMap.post_b3_int.ratioText : (ratioMap.pre_b3_int ? ratioMap.pre_b3_int.ratioText : '—'),
       sub: postRatio !== null
         ? `${postRatio.toFixed(2)}× sensor · Pre ${(b3.b_intercept || 0).toFixed(2)}`
         : `Pre-encode ${(b3.b_intercept || 0).toFixed(3)}`,
@@ -837,6 +1158,7 @@ function evaluateOracleVerdict(benchData, baseline) {
       title: 'Temporal Lag-1',
       status: lagStatus,
       value: postLag !== null ? `${postLag >= 0 ? '+' : ''}${postLag.toFixed(4)}` : (preLag !== null ? `${preLag >= 0 ? '+' : ''}${preLag.toFixed(4)}` : '-'),
+      ratioText: ratioMap.post_lag1 ? ratioMap.post_lag1.ratioText : (ratioMap.pre_lag1 ? ratioMap.pre_lag1.ratioText : '—'),
       sub: preLag !== null ? `Pre-encode ${preLag >= 0 ? '+' : ''}${preLag.toFixed(4)}` : '-',
       baseline: basePostLag !== null ? `Sensor ${basePostLag >= 0 ? '+' : ''}${basePostLag.toFixed(4)} (Pre +${baseline.bench4.lag1_corr_mean.toFixed(4)})` : '-',
       explain: lagStatus === 'pass'
@@ -848,6 +1170,7 @@ function evaluateOracleVerdict(benchData, baseline) {
       title: '8×8 Blocking',
       status: blockStatus,
       value: typeof post8x8 === 'number' ? `${post8x8 >= 0 ? '+' : ''}${post8x8.toFixed(2)} dB` : '-',
+      ratioText: ratioMap.post_8x8_db ? `${ratioMap.post_8x8_db.ratioText}${hfRatio !== null ? ` · Lap ${hfRatio.toFixed(2)}×` : ''}` : '—',
       sub: hfLap !== null ? `HF sharpness ${hfLap.toFixed(1)} LapVar` : '-',
       baseline: basePost && basePost.bench5 ? `≤ 3.0 dB · Sensor +${basePost.bench5.fft_8x8_peak_db.toFixed(2)} dB · Lap ${baseHfLap ? baseHfLap.toFixed(1) : '-'}` : '≤ 3.0 dB',
       explain: blockStatus === 'fail'
@@ -876,10 +1199,14 @@ function evaluateOracleVerdict(benchData, baseline) {
     summary = issues.map((c) => `${c.title}: ${c.explain}`).slice(0, 2).join(' ');
   }
 
-  return { tone, headline, summary, passCount, warnCount, failCount, checks };
+  return { tone, headline, summary, passCount, warnCount, failCount, checks, ratios };
 }
 
 module.exports = {
+  VP8_PROFILES,
+  resolveVp8Profile,
+  computePeriodicHoldMetrics,
+  computeMetricRatios,
   loadFrames,
   analyzeFrames,
   vp8Roundtrip,

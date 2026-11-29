@@ -6,7 +6,7 @@
 
   const S = {
     meta: null,
-    settings: { ip: '', sshKey: '', proxyPort: 8888, vp8Bitrate: '1000k', size: '640x480' },
+    settings: { ip: '', sshKey: '', proxyPort: 8888, vp8Profile: 'ingest', vp8Bitrate: '936k', size: '480x640', exportDir: '' },
     device: null,
     proxy: null,
     tester: null,
@@ -24,8 +24,10 @@
     tHandle: null,
     verdict: 'PASS',
     mask: 'no',
+    vp8Profile: 'ingest',
     binPath: null,
     harPath: null,
+    pdfPath: null,
     // Analyze state
     currentA: null,
     currentB: null,
@@ -324,8 +326,9 @@
 
       armChk.disabled = !d.has_dumper;
       if (!d.has_dumper) armChk.checked = false;
+      const armFrames = S.vp8Profile === 'legacy' ? 60 : 155;
       dumpHint.textContent = d.has_dumper
-        ? `Ready on ${model}. Captures and pulls 60 raw NV12 frames automatically.`
+        ? `Ready on ${model}. Captures and pulls ${armFrames} raw NV12 frames automatically.`
         : 'Disabled on KEYED ship build. Network capture + telemetry still run normally.';
       return;
     }
@@ -448,7 +451,10 @@
     if (!S.capturing) {
       btn.disabled = true;
       try {
-        const res = await api.proxyStartCapture({ armDevDump: $('f_arm_dump').checked });
+        const res = await api.proxyStartCapture({
+          armDevDump: $('f_arm_dump').checked,
+          vp8Profile: S.vp8Profile,
+        });
         if (!res.ok) throw new Error(res.error || 'Could not start capture.');
         if (res.status) renderProxyUI(res.status);
         if (res.device) {
@@ -492,20 +498,28 @@
         label,
         verdict: S.verdict,
         mask: S.mask,
+        vp8Profile: S.vp8Profile,
         notes,
         pullDevDump: $('f_arm_dump').checked && !S.binPath,
         binPath: S.binPath,
         harPath: S.harPath,
+        pdfPath: S.pdfPath,
       });
       if (res.proxyStatus) renderProxyUI(res.proxyStatus);
       if (!res.ok) throw new Error(res.error || 'Failed to save capture.');
 
       const st = res.captureStats || {};
-      logActivity(`Stopped & saved "${res.row.label}" (${st.requests || 0} reqs, ${st.wsFrames || 0} WS frames, ${st.detectEvents || 0} detect)`, 'ok');
-      toast(`Captured "${res.row.label}" · ${st.requests || 0} requests, ${st.wsFrames || 0} WS frames`, { tone: 'ok' });
+      const folderInfo = res.runFolder ? ` → runs/${res.runFolder}/` : '';
+      logActivity(`Stopped & saved "${res.row.label}"${folderInfo} (${st.requests || 0} reqs, ${st.wsFrames || 0} WS frames, ${st.detectEvents || 0} detect)`, 'ok');
+      toast(`Saved run folder "${res.runFolder || res.row.label}"`, {
+        tone: 'ok',
+        action: { label: 'Open Run Folder', onClick: () => api.openRunFolder(res.row.label) },
+        ms: 5200,
+      });
 
       setAttachment('bin', null);
       setAttachment('har', null);
+      setAttachment('pdf', null);
       $('f_notes').value = '';
       await refreshRuns();
 
@@ -514,7 +528,7 @@
       if ([...$('sel_runA').options].some((o) => o.value === res.row.label)) {
         $('sel_runA').value = res.row.label;
       }
-      if (res.analysis && (res.analysis.bench || res.analysis.har)) {
+      if (res.analysis) {
         renderOracle(res.analysis, null);
       } else {
         await loadSelectedOracle();
@@ -550,27 +564,52 @@
     });
   }
 
+  function setVp8Profile(prof) {
+    S.vp8Profile = prof === 'legacy' ? 'legacy' : 'ingest';
+    document.querySelectorAll('#pick_vp8_profile [data-vp8]').forEach((b) => {
+      b.classList.toggle('on', b.dataset.vp8 === S.vp8Profile);
+    });
+    const titleEl = $('dump_strip_title');
+    if (titleEl) {
+      titleEl.textContent = S.vp8Profile === 'legacy'
+        ? 'Arm 60-frame NV12 dump on Start (Legacy)'
+        : 'Arm 155-frame NV12 dump on Start (Ingest)';
+    }
+    renderDeviceUI();
+  }
+
   function setAttachment(kind, filePath, name, size) {
     if (kind === 'bin') {
       S.binPath = filePath || null;
       $('drop_bin').classList.toggle('has-file', !!S.binPath);
-      $('bin_title').textContent = S.binPath ? name : 'Attach Local NV12 Dump (.bin)';
-      $('bin_sub').textContent = S.binPath ? `${fmtBytes(size)} · ready to benchmark` : 'Optional · drag file or click to browse';
+      $('bin_title').textContent = S.binPath ? name : 'Attach NV12 Dump (.bin)';
+      $('bin_sub').textContent = S.binPath ? `${fmtBytes(size)} · ready to benchmark` : 'Optional · drag or browse';
       $('clear_bin').hidden = !S.binPath;
-    } else {
+    } else if (kind === 'har') {
       S.harPath = filePath || null;
       $('drop_har').classList.toggle('has-file', !!S.harPath);
-      $('har_title').textContent = S.harPath ? name : 'Attach Existing HAR (.har)';
-      $('har_sub').textContent = S.harPath ? `${fmtBytes(size)} · ready to parse` : 'Optional fallback · live proxy captures automatically';
+      $('har_title').textContent = S.harPath ? name : 'Attach HAR (.har)';
+      $('har_sub').textContent = S.harPath ? `${fmtBytes(size)} · ready to parse` : 'Optional · proxy captures live';
       $('clear_har').hidden = !S.harPath;
+    } else if (kind === 'pdf') {
+      S.pdfPath = filePath || null;
+      $('drop_pdf').classList.toggle('has-file', !!S.pdfPath);
+      $('pdf_title').textContent = S.pdfPath ? name : 'Attach Vendor PDF (.pdf)';
+      $('pdf_sub').textContent = S.pdfPath ? `${fmtBytes(size)} · 11-check parser ready` : 'Optional · 11-check parser';
+      $('clear_pdf').hidden = !S.pdfPath;
     }
   }
 
   function wireMiniDrop(zoneId, kind, filters) {
     const dz = $(zoneId);
+    const titleMap = {
+      bin: 'Select NV12 Dump (.bin)',
+      har: 'Select HAR Archive (.har)',
+      pdf: 'Select Vendor Report PDF (.pdf)',
+    };
     dz.onclick = async (e) => {
       if (e.target.closest('button')) return;
-      const f = await api.pickFile({ title: kind === 'bin' ? 'Select NV12 Dump (.bin)' : 'Select HAR Archive (.har)', filters });
+      const f = await api.pickFile({ title: titleMap[kind] || 'Select file', filters });
       if (f) setAttachment(kind, f.path, f.name, f.size);
     };
     dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('drag'); };
@@ -602,13 +641,15 @@
         label,
         verdict: S.verdict,
         mask: S.mask,
+        vp8Profile: S.vp8Profile,
         notes,
         pullDevDump: $('f_arm_dump').checked && !S.binPath,
         binPath: S.binPath,
         harPath: S.harPath,
+        pdfPath: S.pdfPath,
       });
       if (!res.ok) throw new Error(res.error || 'Could not save run.');
-      logActivity(`Saved offline run "${label}" (${res.row.verdict})`, 'ok');
+      logActivity(`Saved run folder "${res.runFolder || label}" (${res.row.verdict})`, 'ok');
       toast(`Saved "${label}"`, {
         tone: 'ok',
         action: { label: 'Open in Analysis', onClick: () => openRunInAnalyze(label) },
@@ -616,6 +657,7 @@
       });
       setAttachment('bin', null);
       setAttachment('har', null);
+      setAttachment('pdf', null);
       $('f_notes').value = '';
       resetTimer();
       await refreshRuns();
@@ -836,13 +878,211 @@
       : `<tr><td colspan="5" style="color:var(--ink-3)">No HTTP entries in HAR.</td></tr>`;
   }
 
+  function pdfStatusTone(st) {
+    const u = String(st || '').toUpperCase();
+    if (u === 'PASS') return 'pass';
+    if (u === 'FAIL') return 'fail';
+    if (u === 'WARN') return 'warn';
+    return 'dim';
+  }
+
+  async function attachVendorPdfFlow(targetLabel, explicitPath = null) {
+    if (!targetLabel) {
+      toast('Select a saved run first to attach a Vendor PDF.', { tone: 'bad' });
+      return;
+    }
+    let pdfPath = explicitPath;
+    if (!pdfPath) {
+      const picked = await api.pickFile({
+        title: `Attach Vendor Report PDF for ${targetLabel}`,
+        filters: [{ name: 'Vendor PDF Report', extensions: ['pdf'] }],
+      });
+      if (!picked) return;
+      pdfPath = picked.path;
+    }
+    const dismiss = toast(`Parsing Vendor PDF for ${targetLabel}...`, { ms: 10000 });
+    const res = await api.attachVendorPdf(targetLabel, pdfPath);
+    dismiss();
+    if (!res.ok) {
+      toast(res.error || 'Could not attach Vendor PDF.', { tone: 'bad' });
+      return;
+    }
+    const liv = res.pdf && res.pdf.liveness ? res.pdf.liveness.status : 'UNKNOWN';
+    const score = res.pdf && res.pdf.summary ? res.pdf.summary.score_text : '0 / 11';
+    logActivity(`Vendor PDF attached to "${targetLabel}" · Liveness: ${liv} (${score} checks)`, liv === 'PASS' ? 'ok' : 'bad');
+    toast(`Liveness: ${liv} · ${score} checks passed`, { tone: liv === 'PASS' ? 'ok' : 'bad', ms: 4600 });
+    await refreshRuns();
+    if (S.view === 'analyze' && S.currentA && S.currentA.label === targetLabel && res.analysis) {
+      renderOracle(res.analysis, S.currentB);
+    }
+    if (S.drawerLabel === targetLabel) {
+      openDrawer(targetLabel);
+    }
+  }
+
+  function renderRunFolderBar(rA) {
+    const bar = $('run_folder_bar');
+    if (!rA || !rA.label) {
+      bar.hidden = true;
+      return;
+    }
+    const isSavedRun = Boolean(rA.manifest && S.runs.some((r) => r.label === rA.label));
+    bar.hidden = !isSavedRun && !rA.runDir;
+
+    const folderLabel = rA.runFolder ? `runs/${rA.runFolder}/` : (rA.runDir ? rA.runDir : rA.label);
+    $('rfb_name').textContent = folderLabel;
+    $('rfb_name').title = rA.runDir || folderLabel;
+
+    const runRow = S.runs.find((r) => r.label === rA.label);
+    const arts = (runRow && runRow.artifacts) || {};
+    const tags = [];
+    if (rA.har || arts.har) tags.push('<span class="art-tag">capture.har</span>');
+    if (rA.bench || arts.json) tags.push('<span class="art-tag">oracle.json</span>');
+    if (rA.pdf || arts.pdf) tags.push('<span class="art-tag" style="border-color:var(--accent-line);color:var(--accent)">vendor_report.pdf</span>');
+    if (arts.bin) tags.push('<span class="art-tag">dump.bin</span>');
+    $('rfb_tags').innerHTML = tags.join('') || '<span class="field-hint">Run folder ready</span>';
+
+    const profSwitch = $('ora_profile_switch');
+    const canReanalyze = isSavedRun && !!arts.bin;
+    profSwitch.hidden = !canReanalyze;
+    if (canReanalyze) {
+      const curProf = (rA.bench && rA.bench.vp8_profile) || (rA.manifest && rA.manifest.vp8_profile) || 'ingest';
+      profSwitch.querySelectorAll('[data-ora-prof]').forEach((b) => {
+        b.classList.toggle('on', b.dataset.oraProf === curProf);
+      });
+    }
+
+    $('btn_attach_pdf').hidden = !isSavedRun;
+    $('btn_attach_pdf_lbl').textContent = rA.pdf ? 'Replace Vendor PDF' : 'Attach Vendor PDF';
+  }
+
+  function renderVendorPdfSection(rA) {
+    const wrap = $('oracle_pdf_wrap');
+    const isSavedRun = Boolean(rA && rA.manifest && S.runs.some((r) => r.label === rA.label));
+    const pdf = rA && rA.pdf;
+
+    if (!pdf && !isSavedRun) {
+      wrap.hidden = true;
+      wrap.innerHTML = '';
+      return;
+    }
+    wrap.hidden = false;
+
+    if (!pdf) {
+      wrap.innerHTML = `
+        <div class="pdf-empty-drop" id="ora_pdf_drop" tabindex="0" role="button">
+          <div class="pdf-empty-left">
+            <span class="dz-ico" data-icon="shield" data-size="18"></span>
+            <div>
+              <b>Attach Vendor Verification PDF (11-Check Parser)</b>
+              <span>Drop <code>vendor_report.pdf</code> here or click to copy into this run folder, extract all 11 checks, and highlight Liveness.</span>
+            </div>
+          </div>
+          <button class="btn btn-sm btn-primary" id="btn_ora_drop_pick" type="button">
+            <span data-icon="upload" data-size="13"></span>
+            <span>Attach Vendor PDF</span>
+          </button>
+        </div>
+      `;
+      window.StudioIcons.hydrateIcons(wrap);
+      const dz = $('ora_pdf_drop');
+      dz.onclick = () => attachVendorPdfFlow(rA.label);
+      dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('drag'); };
+      dz.ondragleave = () => dz.classList.remove('drag');
+      dz.ondrop = (e) => {
+        e.preventDefault();
+        dz.classList.remove('drag');
+        const file = e.dataTransfer.files[0];
+        if (!file) return;
+        const fp = api.pathForFile(file);
+        if (fp) attachVendorPdfFlow(rA.label, fp);
+      };
+      return;
+    }
+
+    const liv = pdf.liveness || { status: 'UNKNOWN', raw_name: 'Liveness', raw_status: '—', detail: '' };
+    const sum = pdf.summary || { passed: 0, total_checks: 11, score_text: '0 / 11' };
+    const livTone = pdfStatusTone(liv.status);
+    const checks = pdf.checks || [];
+
+    wrap.innerHTML = `
+      <div class="pdf-panel" id="ora_pdf_panel">
+        <div class="liveness-hero ${livTone}">
+          <div class="lh-main">
+            <span class="liveness-badge ${livTone}">
+              <span data-icon="${livTone === 'pass' ? 'checkCircle' : 'alert'}" data-size="16"></span>
+              <span>Liveness: ${esc(liv.status)}</span>
+            </span>
+            <div class="lh-copy">
+              <h3>${esc(sum.score_text)} Checks Passed</h3>
+              <p>${esc(pdf.file || 'vendor_report.pdf')} · ${esc(liv.raw_name || 'Liveness')}${liv.detail ? ` — ${esc(liv.detail)}` : ''}</p>
+            </div>
+          </div>
+          <div class="lh-right">
+            <span class="meta-chip">${sum.passed} PASS</span>
+            ${sum.failed ? `<span class="meta-chip" style="border-color:var(--bad-line);color:var(--bad)">${sum.failed} FAIL</span>` : ''}
+            ${sum.warned ? `<span class="meta-chip" style="border-color:var(--warn-line);color:var(--warn)">${sum.warned} WARN</span>` : ''}
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table compact pdf-checks-table">
+            <thead>
+              <tr>
+                <th style="width:36px">#</th>
+                <th>Verification Check</th>
+                <th>Vendor Report Label</th>
+                <th>Status</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${checks.map((c) => {
+                const t = pdfStatusTone(c.status);
+                const rowCls = `${c.is_primary ? 'primary-row' : ''}${t === 'fail' ? ' fail-row' : ''}`.trim();
+                return `
+                  <tr class="${rowCls}">
+                    <td class="num">${c.index}</td>
+                    <td><b>${esc(c.canonical_name)}</b>${c.is_primary ? '<span class="primary-pill">Primary</span>' : ''}</td>
+                    <td class="num" style="color:var(--ink-2)">${esc(c.raw_name)}</td>
+                    <td><span class="badge-st badge-${t}">${esc(c.status)}</span></td>
+                    <td class="wrap" style="color:var(--ink-3)">${esc(c.detail || (c.raw_status && c.raw_status !== c.status ? c.raw_status : '—'))}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    window.StudioIcons.hydrateIcons(wrap);
+
+    if (isSavedRun) {
+      const pnl = $('ora_pdf_panel');
+      pnl.ondragover = (e) => { e.preventDefault(); pnl.style.borderColor = 'var(--accent)'; };
+      pnl.ondragleave = () => { pnl.style.borderColor = ''; };
+      pnl.ondrop = (e) => {
+        e.preventDefault();
+        pnl.style.borderColor = '';
+        const file = e.dataTransfer.files[0];
+        if (!file) return;
+        const fp = api.pathForFile(file);
+        if (fp) attachVendorPdfFlow(rA.label, fp);
+      };
+    }
+  }
+
   function renderOracle(rA, rB) {
     S.currentA = rA || null;
     S.currentB = rB || null;
     const hasBench = !!(rA && rA.bench && rA.oracle);
     const hasHar = !!(rA && rA.har);
+    const hasPdf = !!(rA && rA.pdf);
 
-    $('analyze_empty').hidden = hasBench || hasHar;
+    renderRunFolderBar(rA);
+    renderVendorPdfSection(rA);
+
+    $('analyze_empty').hidden = hasBench || hasHar || hasPdf || !!(rA && rA.manifest);
     $('oracle_bench_wrap').hidden = !hasBench;
 
     if (hasBench) {
@@ -859,7 +1099,10 @@
       const b1 = rA.bench.bench1;
       const vp8 = rA.bench.post_vp8;
       const chips = [`${b1.w}×${b1.h} · ${b1.fourcc}`, `${b1.frames} frames`];
-      if (vp8) chips.push(`VP8 ${vp8.bitrate} @ ${vp8.fps} fps`);
+      if (vp8) {
+        const profTag = vp8.profile === 'ingest' ? 'Ingest' : 'Legacy';
+        chips.push(`${profTag} VP8 ${vp8.bitrate} @ ${vp8.fps} fps`);
+      }
       $('vh_meta').innerHTML = chips.map((c) => `<span class="meta-chip">${esc(c)}</span>`).join('');
 
       $('metric_cards').innerHTML = o.checks.map((c) => `
@@ -869,6 +1112,7 @@
             <span class="badge-st badge-${c.status}">${c.status}</span>
           </div>
           <div class="mcard-val">${esc(c.value)}</div>
+          ${c.ratioText ? `<div class="mcard-ratio">${esc(c.ratioText)}</div>` : ''}
           <div class="mcard-sub">${esc(c.sub)}</div>
           <div class="mcard-explain">${esc(c.explain)}</div>
           <div class="mcard-base num">${esc(c.baseline)}</div>
@@ -891,24 +1135,27 @@
         thB.title = rB.label;
       }
 
-      const rows = [
-        ['Pre-Encode Grain (b3)', fmtNum(cA.sensor_pre_b3, 3), fmtNum(cA.ours_pre_b3, 3), fmtNum(cB.ours_pre_b3, 3)],
-        ['Post-VP8 Grain (b3)', fmtNum(cA.sensor_post_b3, 3), fmtNum(cA.ours_post_b3, 3), fmtNum(cB.ours_post_b3, 3)],
-        ['Post-VP8 Ratio vs Sensor', '1.000×', cA.post_b3_ratio ? `${cA.post_b3_ratio.toFixed(3)}×` : '—', cB.post_b3_ratio ? `${cB.post_b3_ratio.toFixed(3)}×` : '—'],
-        ['Pre-Encode Lag-1', fmtNum(cA.sensor_pre_lag1, 4), fmtNum(cA.ours_pre_lag1, 4), fmtNum(cB.ours_pre_lag1, 4)],
-        ['Post-VP8 Lag-1', fmtNum(cA.sensor_post_lag1, 4), fmtNum(cA.ours_post_lag1, 4), fmtNum(cB.ours_post_lag1, 4)],
-        ['Post-VP8 8×8 Peak', fmtNum(cA.sensor_post_8x8, 2, ' dB'), fmtNum(cA.ours_post_8x8, 2, ' dB'), fmtNum(cB.ours_post_8x8, 2, ' dB')],
-        ['Pre HF Sharpness (LapVar)', fmtNum(cA.sensor_pre_hf_lap, 1), fmtNum(cA.ours_pre_hf_lap, 1), fmtNum(cB.ours_pre_hf_lap, 1)],
-        ['Pre HF Residual Energy', fmtNum(cA.sensor_pre_hf_hp, 2), fmtNum(cA.ours_pre_hf_hp, 2), fmtNum(cB.ours_pre_hf_hp, 2)],
-      ];
-      $('ora_cmp_body').innerHTML = rows.map((x) => `
-        <tr>
-          <td>${esc(x[0])}</td>
-          <td class="r num">${esc(x[1])}</td>
-          <td class="r num" style="color:var(--ink);font-weight:500">${esc(x[2])}</td>
-          ${showB ? `<td class="r num">${esc(x[3])}</td>` : ''}
-        </tr>
-      `).join('');
+      const ratiosA = Array.isArray(cA.ratios) && cA.ratios.length ? cA.ratios : (o.ratios || []);
+      const ratiosBMap = Object.fromEntries(((cB.ratios || (rB && rB.oracle && rB.oracle.ratios) || [])).map((x) => [x.key, x]));
+
+      const fmtVal = (v, digits, unit) => {
+        if (v === null || v === undefined || Number.isNaN(v)) return '—';
+        return `${Number(v).toFixed(digits)}${unit ? ' ' + unit : ''}`;
+      };
+
+      $('ora_cmp_body').innerHTML = ratiosA.map((row) => {
+        const rb = ratiosBMap[row.key];
+        const bText = rb ? `${fmtVal(rb.ours, row.digits, row.unit)} (${rb.ratioText})` : '—';
+        return `
+          <tr>
+            <td>${esc(row.label)}</td>
+            <td class="r num">${esc(fmtVal(row.sensor, row.digits, row.unit))}</td>
+            <td class="r num" style="color:var(--ink);font-weight:500">${esc(fmtVal(row.ours, row.digits, row.unit))}</td>
+            <td class="r num ratio-cell">${esc(row.ratioText)}</td>
+            ${showB ? `<td class="r num">${esc(bText)}</td>` : ''}
+          </tr>
+        `;
+      }).join('');
 
       requestAnimationFrame(() => drawComparisonChart(cA, rB && rB.comparison));
     }
@@ -978,7 +1225,7 @@
     });
 
     if (!filtered.length) {
-      tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;padding:28px;color:var(--ink-3)">No runs match your filter.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;padding:28px;color:var(--ink-3)">No runs match your filter.</td></tr>`;
       return;
     }
 
@@ -988,7 +1235,15 @@
       const arts = [];
       if (r.artifacts && r.artifacts.bin) arts.push('BIN');
       if (r.artifacts && r.artifacts.har) arts.push('HAR');
+      if (r.artifacts && r.artifacts.pdf) arts.push('PDF');
       const artHtml = arts.length ? `<span class="art-dots">${arts.map((a) => `<span class="art-tag">${a}</span>`).join('')}</span>` : '';
+      const liv = r.liveness_status && r.liveness_status !== '-' ? r.liveness_status : '';
+      const livHtml = liv
+        ? `<span class="badge-st badge-${pdfStatusTone(liv)}">${esc(liv)}</span> <span class="num" style="color:var(--ink-3);font-size:11px">${esc(r.pdf_checks || '')}</span>`
+        : '<span style="color:var(--ink-4)">—</span>';
+      const cadTxt = (r.cadence_6hz_db && r.cadence_6hz_db !== '-') || (r.mod5_ratio && r.mod5_ratio !== '-')
+        ? `${r.cadence_6hz_db || '—'} · ${r.mod5_ratio || '—'}`
+        : '—';
       return `
         <tr class="${selCls}" data-label="${esc(r.label)}">
           <td class="col-chk"><input class="run-chk" type="checkbox" data-cmp="${esc(r.label)}" ${checked}></td>
@@ -996,9 +1251,10 @@
           <td class="num"><b style="color:var(--ink)">${esc(r.label)}</b>${artHtml}</td>
           <td class="num">${esc(r.build_ver)} · <span style="color:var(--ink-3)">${esc(r.engine_mode)}</span></td>
           <td><span class="badge-st ${verdictBadgeClass(r.verdict)}">${esc(r.verdict)}</span></td>
+          <td>${livHtml}</td>
           <td class="r num">${esc(r.post_b3_int)} <span style="color:var(--ink-3)">${r.post_b3_ratio && r.post_b3_ratio !== '-' ? `(${esc(r.post_b3_ratio)})` : ''}</span></td>
           <td class="r num">${esc(r.post_8x8_db)}</td>
-          <td class="r num">${esc(r.pre_hf_lap)}</td>
+          <td class="r num">${esc(cadTxt)}</td>
           <td class="wrap">${esc(r.notes || '—')}</td>
         </tr>
       `;
@@ -1029,22 +1285,89 @@
     });
   }
 
+  function renderDrawerPdfBlock(label, pdf) {
+    const slot = $('drawer_pdf_slot');
+    if (!slot) return;
+    if (!pdf) {
+      slot.innerHTML = `
+        <div class="drawer-pdf-drop" id="drawer_pdf_drop" tabindex="0" role="button">
+          <span data-icon="shield" data-size="16" style="color:var(--accent)"></span>
+          <b>Attach Vendor PDF (11 Checks)</b>
+          <span>Click or drop <code>vendor_report.pdf</code> to parse Liveness + 11 checks into this run folder.</span>
+        </div>
+      `;
+      window.StudioIcons.hydrateIcons(slot);
+      const dz = $('drawer_pdf_drop');
+      dz.onclick = () => attachVendorPdfFlow(label);
+      dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('drag'); };
+      dz.ondragleave = () => dz.classList.remove('drag');
+      dz.ondrop = (e) => {
+        e.preventDefault();
+        dz.classList.remove('drag');
+        const file = e.dataTransfer.files[0];
+        if (!file) return;
+        const fp = api.pathForFile(file);
+        if (fp) attachVendorPdfFlow(label, fp);
+      };
+      return;
+    }
+
+    const liv = pdf.liveness || { status: 'UNKNOWN' };
+    const sum = pdf.summary || { score_text: '0 / 11' };
+    const t = pdfStatusTone(liv.status);
+    slot.innerHTML = `
+      <div class="drawer-pdf-box" id="drawer_pdf_box">
+        <div class="drawer-pdf-head">
+          <span class="liveness-badge ${t}" style="padding:5px 10px;font-size:12px">Liveness: ${esc(liv.status)}</span>
+          <span class="num" style="font-size:12px;color:var(--ink-2)">${esc(sum.score_text)} Passed</span>
+          <button class="link-btn" id="btn_drawer_replace_pdf" type="button">Replace PDF</button>
+        </div>
+        <div class="drawer-pdf-list">
+          ${(pdf.checks || []).map((c) => {
+            const ct = pdfStatusTone(c.status);
+            return `
+              <div class="drawer-pdf-row${c.is_primary ? ' primary' : ''}${ct === 'fail' ? ' fail' : ''}">
+                <span>${c.index}. ${esc(c.canonical_name)}${c.is_primary ? ' ★' : ''}</span>
+                <span class="badge-st badge-${ct}">${esc(c.status)}</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+    const repBtn = $('btn_drawer_replace_pdf');
+    if (repBtn) repBtn.onclick = () => attachVendorPdfFlow(label);
+    const box = $('drawer_pdf_box');
+    box.ondragover = (e) => { e.preventDefault(); box.style.borderColor = 'var(--accent)'; };
+    box.ondragleave = () => { box.style.borderColor = ''; };
+    box.ondrop = (e) => {
+      e.preventDefault();
+      box.style.borderColor = '';
+      const file = e.dataTransfer.files[0];
+      if (!file) return;
+      const fp = api.pathForFile(file);
+      if (fp) attachVendorPdfFlow(label, fp);
+    };
+  }
+
   function openDrawer(label) {
     const row = S.runs.find((r) => r.label === label);
     if (!row) return;
     S.drawerLabel = label;
     $('drawer_label').textContent = row.label;
-    $('drawer_meta').textContent = `${row.timestamp} · v${row.build_ver} (${row.engine_mode})`;
+    $('drawer_meta').textContent = `${row.timestamp} · v${row.build_ver} (${row.engine_mode})${row.run_folder ? ` · ${row.run_folder}` : ''}`;
     $('btn_drawer_delete').disabled = row.label === 'sensor_arm0';
 
     $('drawer_body').innerHTML = `
+      <div id="drawer_pdf_slot"></div>
+
       <div class="kv-grid">
         <div class="kv-box"><span>Post-VP8 Grain (b3)</span><b>${esc(row.post_b3_int)} (${esc(row.post_b3_ratio)})</b></div>
         <div class="kv-box"><span>Pre-Encode Grain (b3)</span><b>${esc(row.pre_b3_int)}</b></div>
         <div class="kv-box"><span>Post-VP8 8×8 Peak</span><b>${esc(row.post_8x8_db)}</b></div>
-        <div class="kv-box"><span>Post-VP8 Lag-1</span><b>${esc(row.post_lag1)}</b></div>
+        <div class="kv-box"><span>Cadence 6Hz / mod-5</span><b>${esc(row.cadence_6hz_db || '—')} / ${esc(row.mod5_ratio || '—')}</b></div>
         <div class="kv-box"><span>HF Texture (Lap / HP)</span><b>${esc(row.pre_hf_lap)} / ${esc(row.pre_hf_hp)}</b></div>
-        <div class="kv-box"><span>Engine __text Hash</span><b>${esc(row.engine_text_sha8)}</b></div>
+        <div class="kv-box"><span>VP8 Profile</span><b>${esc(row.vp8_profile || 'legacy')}</b></div>
         <div class="kv-box" style="grid-column:1/-1"><span>Active Clip</span><b>${esc(row.clip_name)} (${esc(row.clip_sha8)})</b></div>
         <div class="kv-box" style="grid-column:1/-1"><span>Pipeline Flags</span><div class="dev-flags" style="margin-top:6px">${
           [
@@ -1071,8 +1394,16 @@
         <input class="inp" type="text" id="d_notes" value="${esc(row.notes || '')}" placeholder="Add notes for this run...">
       </div>
     `;
+    renderDrawerPdfBlock(label, null);
     $('run_drawer').hidden = false;
     renderRunsTable();
+
+    // Load full run artifacts (including parsed 11-check PDF if attached)
+    api.analyzeRun(label).then((full) => {
+      if (S.drawerLabel === label && full && full.pdf) {
+        renderDrawerPdfBlock(label, full.pdf);
+      }
+    }).catch(() => {});
   }
 
   function closeDrawer() {
@@ -1114,8 +1445,10 @@
     $('s_ip').value = S.settings.ip || '';
     $('s_key').value = S.settings.sshKey || '';
     $('s_port').value = String(S.settings.proxyPort || 8888);
-    $('s_bitrate').value = S.settings.vp8Bitrate || '1000k';
-    $('s_size').value = S.settings.size || '640x480';
+    $('s_profile').value = S.settings.vp8Profile || 'ingest';
+    $('s_bitrate').value = S.settings.vp8Bitrate || '936k';
+    $('s_size').value = S.settings.size || '480x640';
+    $('s_export_dir').value = S.settings.exportDir || '';
     $('modal_test_result').textContent = '';
     $('modal_test_result').className = 'test-result';
     $('settings_scrim').hidden = false;
@@ -1128,14 +1461,18 @@
 
   async function saveModalSettings() {
     const portVal = Math.max(1024, Math.min(65535, Number($('s_port').value) || 8888));
+    const prof = $('s_profile').value || 'ingest';
     const next = {
       ip: $('s_ip').value.trim(),
       sshKey: $('s_key').value.trim(),
       proxyPort: portVal,
-      vp8Bitrate: $('s_bitrate').value,
+      vp8Profile: prof,
+      vp8Bitrate: prof === 'legacy' ? '1000k' : '936k',
       size: $('s_size').value,
+      exportDir: $('s_export_dir').value.trim(),
     };
     S.settings = await api.saveSettings(next);
+    setVp8Profile(S.settings.vp8Profile === 'legacy' ? 'legacy' : 'ingest');
     closeSettings();
     const st = await api.proxyStatus();
     renderProxyUI(st);
@@ -1293,6 +1630,15 @@
       const r = await api.pickSshKey();
       if (r && r.path) $('s_key').value = r.path;
     };
+    $('btn_browse_export_dir').onclick = async () => {
+      const r = await api.pickDirectory({ title: 'Select Workspace / Export Runs Directory' });
+      if (r && r.path) $('s_export_dir').value = r.path;
+    };
+    $('s_profile').onchange = () => {
+      const p = $('s_profile').value;
+      if (p === 'ingest') $('s_size').value = '480x640';
+      else if (p === 'legacy') $('s_size').value = '640x480';
+    };
 
     $('btn_test_conn').onclick = () => probePhone({ quiet: false });
     $('btn_step1_probe').onclick = () => probePhone({ quiet: false });
@@ -1336,11 +1682,16 @@
     document.querySelectorAll('#pick_mask .seg-btn').forEach((b) => {
       b.onclick = () => setMask(b.dataset.v);
     });
+    document.querySelectorAll('#pick_vp8_profile [data-vp8]').forEach((b) => {
+      b.onclick = () => setVp8Profile(b.dataset.vp8);
+    });
 
     wireMiniDrop('drop_bin', 'bin', [{ name: 'NV12 Frame Dump', extensions: ['bin'] }]);
     wireMiniDrop('drop_har', 'har', [{ name: 'HAR Archive', extensions: ['har', 'json'] }]);
+    wireMiniDrop('drop_pdf', 'pdf', [{ name: 'Vendor PDF Report', extensions: ['pdf'] }]);
     $('clear_bin').onclick = (e) => { e.stopPropagation(); setAttachment('bin', null); };
     $('clear_har').onclick = (e) => { e.stopPropagation(); setAttachment('har', null); };
+    $('clear_pdf').onclick = (e) => { e.stopPropagation(); setAttachment('pdf', null); };
     $('btn_save_run').onclick = saveOfflineRun;
     $('btn_clear_log').onclick = () => { $('activity_log').innerHTML = ''; };
 
@@ -1348,8 +1699,8 @@
     const dz = $('oracle_dropzone');
     const browseAnalyze = async () => {
       const f = await api.pickFile({
-        title: 'Open NV12 Dump (.bin) or HAR Archive (.har)',
-        filters: [{ name: 'Capture Artifacts', extensions: ['bin', 'har', 'json'] }],
+        title: 'Open NV12 Dump (.bin), HAR Archive (.har), or Vendor PDF (.pdf)',
+        filters: [{ name: 'Capture & Report Artifacts', extensions: ['bin', 'har', 'pdf', 'json'] }],
       });
       if (f) await quickInspectFile(f.path);
     };
@@ -1366,6 +1717,26 @@
       const fp = api.pathForFile(file);
       if (fp) await quickInspectFile(fp);
     };
+
+    $('btn_open_run_folder').onclick = () => {
+      api.openRunFolder(S.currentA && S.currentA.label);
+    };
+    $('btn_attach_pdf').onclick = () => {
+      attachVendorPdfFlow(S.currentA && S.currentA.label);
+    };
+    document.querySelectorAll('#ora_profile_switch [data-ora-prof]').forEach((b) => {
+      b.onclick = async () => {
+        if (!S.currentA || !S.currentA.label) return;
+        const prof = b.dataset.oraProf;
+        const dismiss = toast(`Re-running VP8 Oracle (${prof === 'ingest' ? '480×640@30 936k' : '640×480@15 1000k'})...`, { ms: 15000 });
+        const r = await api.reanalyzeProfile(S.currentA.label, prof);
+        dismiss();
+        if (!r.ok) return toast(r.error || 'Could not re-analyze profile.', { tone: 'bad' });
+        await refreshRuns();
+        renderOracle(r.analysis, S.currentB);
+        toast(`Switched Oracle VP8 profile to ${prof === 'ingest' ? 'Ingest 936k@30' : 'Legacy 1000k@15'}`, { tone: 'ok' });
+      };
+    });
 
     $('btn_load_sample').onclick = loadSampleBaseline;
     $('btn_empty_sample').onclick = loadSampleBaseline;
@@ -1408,6 +1779,7 @@
 
     // Drawer
     $('btn_close_drawer').onclick = closeDrawer;
+    $('btn_drawer_folder').onclick = () => { if (S.drawerLabel) api.openRunFolder(S.drawerLabel); };
     $('btn_drawer_analyze').onclick = () => { if (S.drawerLabel) openRunInAnalyze(S.drawerLabel); };
     $('btn_drawer_save').onclick = async () => {
       if (!S.drawerLabel) return;
@@ -1471,6 +1843,9 @@
     quickInspectFile,
     loadSampleBaseline,
     openRunInAnalyze,
+    attachVendorPdfFlow,
+    renderOracle,
+    refreshRuns,
     toggleCapture,
     renderUpdateState,
     renderTesterUI,
@@ -1487,6 +1862,7 @@
     const meta = await api.getMeta();
     S.meta = meta;
     S.settings = meta.settings || S.settings;
+    setVp8Profile(S.settings.vp8Profile === 'legacy' ? 'legacy' : 'ingest');
 
     if (meta.platform === 'darwin') {
       document.body.dataset.platform = 'mac';

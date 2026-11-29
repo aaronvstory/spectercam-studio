@@ -50,6 +50,49 @@ function createMultiSanCert(hosts, ca) {
   };
 }
 
+const TESTER_PRESETS = {
+  '480x640@30': {
+    label: '480×640 @ 30 (Ingest)',
+    width: 480,
+    height: 640,
+    frameRate: 30,
+    portrait: true,
+    constraints: { width: { ideal: 480 }, height: { ideal: 640 }, frameRate: { ideal: 30 } },
+  },
+  '640x480@15': {
+    label: '640×480 @ 15',
+    width: 640,
+    height: 480,
+    frameRate: 15,
+    portrait: false,
+    constraints: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } },
+  },
+  '720p@30': {
+    label: '720p @ 30',
+    width: 1280,
+    height: 720,
+    frameRate: 30,
+    portrait: false,
+    constraints: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+  },
+  '1080p@30': {
+    label: '1080p @ 30',
+    width: 1920,
+    height: 1080,
+    frameRate: 30,
+    portrait: false,
+    constraints: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+  },
+  'auto': {
+    label: 'Auto / Max',
+    width: null,
+    height: null,
+    frameRate: null,
+    portrait: false,
+    constraints: {},
+  },
+};
+
 function buildTesterHtml() {
   return `<!doctype html>
 <html lang="en">
@@ -90,9 +133,10 @@ function buildTesterHtml() {
   .dot { width:7px; height:7px; border-radius:50%; background:currentColor; }
 
   .stage {
-    position:relative; width:100%; aspect-ratio:4/3; max-height:60vh;
+    position:relative; width:100%; aspect-ratio:3/4; max-height:62vh;
     background:#0c0d10; border:1px solid var(--line2); border-radius:10px; overflow:hidden;
   }
+  .stage.landscape { aspect-ratio:4/3; }
   .stage video { width:100%; height:100%; object-fit:contain; display:block; background:#000; }
   .stage.fill video { object-fit:cover; }
   .hud {
@@ -184,7 +228,8 @@ function buildTesterHtml() {
 
     <span class="lbl">Resolution &amp; Frame Rate Preset</span>
     <div class="row" id="presets">
-      <button class="btn on" data-preset="640x480@15" type="button">640×480 @ 15</button>
+      <button class="btn on" data-preset="480x640@30" type="button">480×640 @ 30 (Ingest)</button>
+      <button class="btn" data-preset="640x480@15" type="button">640×480 @ 15</button>
       <button class="btn" data-preset="720p@30" type="button">720p @ 30</button>
       <button class="btn" data-preset="1080p@30" type="button">1080p @ 30</button>
       <button class="btn" data-preset="auto" type="button">Auto / Max</button>
@@ -220,7 +265,7 @@ function buildTesterHtml() {
   let stream = null;
   let facing = 'user';
   let deviceId = '';
-  let preset = '640x480@15';
+  let preset = '480x640@30';
   let measuredFps = 0;
   let frameCount = 0;
   let lastFpsTs = performance.now();
@@ -228,6 +273,7 @@ function buildTesterHtml() {
   let wsOk = false;
 
   const PRESETS = {
+    '480x640@30': { width: { ideal: 480 }, height: { ideal: 640 }, frameRate: { ideal: 30 } },
     '640x480@15': { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } },
     '720p@30': { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
     '1080p@30': { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
@@ -303,6 +349,11 @@ function buildTesterHtml() {
 
   function updateHud() {
     const p = currentPayload();
+    if (p.width && p.height) {
+      $('stage').classList.toggle('landscape', p.width > p.height);
+    } else {
+      $('stage').classList.toggle('landscape', preset !== '480x640@30');
+    }
     $('hud_res').textContent = (p.width && p.height ? p.width + '×' + p.height : '— × —') + ' · ' + p.fps.toFixed(1) + ' fps';
     $('hud_track').textContent = p.label || 'No stream';
     $('m_res').textContent = p.width && p.height ? (p.width + ' × ' + p.height) : '—';
@@ -581,7 +632,7 @@ class CameraTesterServer extends EventEmitter {
       aspect: '—',
       orientation: 'portrait',
       facing: 'user',
-      preset: '640x480@15',
+      preset: '480x640@30',
       label: 'Connecting...',
       readyState: 'live',
       lastSeenMs: Date.now(),
@@ -687,4 +738,4 @@ class CameraTesterServer extends EventEmitter {
   }
 }
 
-module.exports = { CameraTesterServer, buildTesterHtml, createMultiSanCert };
+module.exports = { CameraTesterServer, buildTesterHtml, createMultiSanCert, TESTER_PRESETS };

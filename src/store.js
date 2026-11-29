@@ -8,6 +8,7 @@ const CSV_FIELDS = [
   'clip_name', 'clip_sha8',
   'pre_b3_int', 'post_b3_int', 'post_b3_ratio', 'post_lag1', 'post_8x8_db',
   'pre_hf_lap', 'pre_hf_hp', 'verdict', 'mask_present', 'notes',
+  'vp8_profile', 'liveness_status', 'pdf_checks', 'cadence_6hz_db', 'mod5_ratio', 'run_folder',
 ];
 
 function csvEscape(v) {
@@ -35,6 +36,16 @@ function parseCsvLine(line) {
   return out;
 }
 
+function formatFolderTimestamp(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+function slugifyLabel(label) {
+  const clean = String(label || 'run').trim().replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48);
+  return clean || 'run';
+}
+
 class RunStore {
   constructor(runsDir, defaultBaselinePath) {
     this.runsDir = runsDir;
@@ -53,13 +64,94 @@ class RunStore {
     try { return JSON.parse(fs.readFileSync(this.baselinePath, 'utf8')); } catch (_) { return null; }
   }
 
-  hasArtifacts(label) {
-    if (!label) return { bin: false, har: false, json: false };
+  createRunFolder(label, date = new Date()) {
+    fs.mkdirSync(this.runsDir, { recursive: true });
+    const baseName = `${formatFolderTimestamp(date)}_${slugifyLabel(label)}`;
+    let folderName = baseName;
+    let folderPath = path.join(this.runsDir, folderName);
+    let suffix = 2;
+    while (fs.existsSync(folderPath)) {
+      folderName = `${baseName}_${suffix++}`;
+      folderPath = path.join(this.runsDir, folderName);
+    }
+    fs.mkdirSync(folderPath, { recursive: true });
+    return { folderName, folderPath };
+  }
+
+  getRunDir(label) {
+    if (!label) return null;
+    const row = this.findRow(label);
+    if (row && row.run_folder) {
+      const candidate = path.join(this.runsDir, row.run_folder);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  ensureRunDir(label) {
+    const existing = this.getRunDir(label);
+    if (existing) {
+      return { folderName: path.basename(existing), folderPath: existing };
+    }
+    const created = this.createRunFolder(label);
+    this.updateRow(label, { run_folder: created.folderName });
+    return created;
+  }
+
+  getRunFilePaths(label) {
+    const runDir = this.getRunDir(label);
+    const flatBin = path.join(this.runsDir, `${label}.bin`);
+    const flatHar = path.join(this.runsDir, `${label}.har`);
+    const flatJson = path.join(this.runsDir, `${label}.json`);
+    const dirBin = runDir ? path.join(runDir, 'dump.bin') : null;
+    const dirHar = runDir ? path.join(runDir, 'capture.har') : null;
+    const dirOracle = runDir ? path.join(runDir, 'oracle.json') : null;
+    const dirPdf = runDir ? path.join(runDir, 'vendor_report.pdf') : null;
+
     return {
-      bin: fs.existsSync(path.join(this.runsDir, `${label}.bin`)),
-      har: fs.existsSync(path.join(this.runsDir, `${label}.har`)),
-      json: fs.existsSync(path.join(this.runsDir, `${label}.json`)),
+      runDir,
+      binPath: (dirBin && fs.existsSync(dirBin)) ? dirBin : (fs.existsSync(flatBin) ? flatBin : null),
+      harPath: (dirHar && fs.existsSync(dirHar)) ? dirHar : (fs.existsSync(flatHar) ? flatHar : null),
+      oraclePath: (dirOracle && fs.existsSync(dirOracle)) ? dirOracle : null,
+      jsonPath: (dirOracle && fs.existsSync(dirOracle)) ? dirOracle : (fs.existsSync(flatJson) ? flatJson : null),
+      pdfPath: (dirPdf && fs.existsSync(dirPdf)) ? dirPdf : null,
     };
+  }
+
+  hasArtifacts(label) {
+    if (!label) return { bin: false, har: false, json: false, pdf: false, folder: false, runDir: null };
+    const fp = this.getRunFilePaths(label);
+    return {
+      bin: !!fp.binPath,
+      har: !!fp.harPath,
+      json: !!fp.jsonPath,
+      pdf: !!fp.pdfPath,
+      folder: !!fp.runDir,
+      runDir: fp.runDir,
+    };
+  }
+
+  mirrorToExportDir(exportDir, folderName) {
+    if (!exportDir) return null;
+    const targetRoot = path.resolve(exportDir);
+    if (targetRoot === path.resolve(this.runsDir)) return null;
+    fs.mkdirSync(targetRoot, { recursive: true });
+    let mirroredRunDir = null;
+    if (folderName) {
+      const srcDir = path.join(this.runsDir, folderName);
+      if (fs.existsSync(srcDir)) {
+        mirroredRunDir = path.join(targetRoot, folderName);
+        fs.mkdirSync(mirroredRunDir, { recursive: true });
+        for (const name of fs.readdirSync(srcDir)) {
+          const s = path.join(srcDir, name);
+          const d = path.join(mirroredRunDir, name);
+          if (fs.statSync(s).isFile()) fs.copyFileSync(s, d);
+        }
+      }
+    }
+    if (fs.existsSync(this.csvPath)) fs.copyFileSync(this.csvPath, path.join(targetRoot, 'manifest.csv'));
+    if (fs.existsSync(this.mdPath)) fs.copyFileSync(this.mdPath, path.join(targetRoot, 'manifest.md'));
+    return mirroredRunDir;
   }
 
   seedControlRowIfEmpty() {
@@ -86,6 +178,12 @@ class RunStore {
       verdict: 'control',
       mask_present: 'na',
       notes: 'Bundled iPhone 11 real front camera reference (640x480 420v)',
+      vp8_profile: 'legacy',
+      liveness_status: '-',
+      pdf_checks: '-',
+      cadence_6hz_db: '-',
+      mod5_ratio: '-',
+      run_folder: '',
     });
   }
 
@@ -98,6 +196,7 @@ class RunStore {
     for (let i = 1; i < lines.length; i++) {
       const vals = parseCsvLine(lines[i]);
       const obj = {};
+      for (const k of CSV_FIELDS) obj[k] = '';
       headers.forEach((h, idx) => { obj[h] = vals[idx] || ''; });
       rows.push(obj);
     }
@@ -123,12 +222,23 @@ class RunStore {
   appendRow(row) {
     fs.mkdirSync(this.runsDir, { recursive: true });
     const exists = fs.existsSync(this.csvPath);
-    const line = CSV_FIELDS.map((k) => csvEscape(row[k] ?? '')).join(',') + '\n';
+    const expectedHeader = CSV_FIELDS.join(',');
     if (!exists) {
-      fs.writeFileSync(this.csvPath, CSV_FIELDS.join(',') + '\n' + line, 'utf8');
-    } else {
-      fs.appendFileSync(this.csvPath, line, 'utf8');
+      const line = CSV_FIELDS.map((k) => csvEscape(row[k] ?? '')).join(',') + '\n';
+      fs.writeFileSync(this.csvPath, expectedHeader + '\n' + line, 'utf8');
+      this.rewriteMarkdown();
+      return;
     }
+    const firstLine = fs.readFileSync(this.csvPath, 'utf8').split(/\r?\n/, 1)[0];
+    if (firstLine !== expectedHeader) {
+      // Seamlessly upgrade older v1.1.0 manifest.csv headers while preserving all rows
+      const existingRows = this.listRows();
+      existingRows.push(row);
+      this.writeAllRows(existingRows);
+      return;
+    }
+    const line = CSV_FIELDS.map((k) => csvEscape(row[k] ?? '')).join(',') + '\n';
+    fs.appendFileSync(this.csvPath, line, 'utf8');
     this.rewriteMarkdown();
   }
 
@@ -140,6 +250,17 @@ class RunStore {
         if (patch.verdict !== undefined) rows[i].verdict = String(patch.verdict).slice(0, 32);
         if (patch.mask_present !== undefined) rows[i].mask_present = String(patch.mask_present).slice(0, 16);
         if (patch.notes !== undefined) rows[i].notes = String(patch.notes).slice(0, 300);
+        if (patch.vp8_profile !== undefined) rows[i].vp8_profile = String(patch.vp8_profile).slice(0, 24);
+        if (patch.liveness_status !== undefined) rows[i].liveness_status = String(patch.liveness_status).slice(0, 24);
+        if (patch.pdf_checks !== undefined) rows[i].pdf_checks = String(patch.pdf_checks).slice(0, 24);
+        if (patch.cadence_6hz_db !== undefined) rows[i].cadence_6hz_db = String(patch.cadence_6hz_db).slice(0, 24);
+        if (patch.mod5_ratio !== undefined) rows[i].mod5_ratio = String(patch.mod5_ratio).slice(0, 24);
+        if (patch.run_folder !== undefined) rows[i].run_folder = String(patch.run_folder).slice(0, 128);
+        if (patch.pre_b3_int !== undefined) rows[i].pre_b3_int = String(patch.pre_b3_int).slice(0, 24);
+        if (patch.post_b3_int !== undefined) rows[i].post_b3_int = String(patch.post_b3_int).slice(0, 24);
+        if (patch.post_b3_ratio !== undefined) rows[i].post_b3_ratio = String(patch.post_b3_ratio).slice(0, 24);
+        if (patch.post_lag1 !== undefined) rows[i].post_lag1 = String(patch.post_lag1).slice(0, 24);
+        if (patch.post_8x8_db !== undefined) rows[i].post_8x8_db = String(patch.post_8x8_db).slice(0, 24);
         updated = rows[i];
         break;
       }
@@ -154,11 +275,16 @@ class RunStore {
       return { ok: false, error: 'The bundled iPhone 11 sensor baseline cannot be deleted.' };
     }
     const rows = this.listRows();
+    const target = rows.find((r) => r.label === label);
     const next = rows.filter((r) => r.label !== label);
     if (next.length === rows.length) {
       return { ok: false, error: `Run "${label}" not found.` };
     }
     this.writeAllRows(next);
+    if (target && target.run_folder) {
+      const dirPath = path.join(this.runsDir, target.run_folder);
+      try { if (fs.existsSync(dirPath)) fs.rmSync(dirPath, { recursive: true, force: true }); } catch (_) {}
+    }
     for (const ext of ['.bin', '.har', '.json']) {
       const fp = path.join(this.runsDir, `${label}${ext}`);
       try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
@@ -168,7 +294,11 @@ class RunStore {
 
   rewriteMarkdown() {
     const rows = this.listRows();
-    const hdr = ['Time', 'Label', 'Ver', '__text', 'Mode', 'pg/ct/ll/gr/mir', 'Clip', 'Pre b3', 'Post b3', 'Ratio', 'Post lag1', 'Post 8x8', 'HF Lap', 'Verdict', 'Mask', 'Notes'];
+    const hdr = [
+      'Time', 'Label', 'Ver', '__text', 'Mode', 'pg/ct/ll/gr/mir', 'Profile',
+      'Pre b3', 'Post b3', 'Ratio', 'Post lag1', 'Post 8x8', '6Hz / mod5',
+      'Liveness', 'PDF Checks', 'Verdict', 'Mask', 'Folder', 'Notes',
+    ];
     const lines = [
       '# SpecterCam Studio Run Manifest',
       '',
@@ -179,10 +309,14 @@ class RunStore {
     ];
     for (const r of rows) {
       const tun = `${r.poolguard}/${r.coltag}/${r.lowlat}/${r.grain}/${r.mirror}`;
+      const cad = (r.cadence_6hz_db && r.cadence_6hz_db !== '-') || (r.mod5_ratio && r.mod5_ratio !== '-')
+        ? `${r.cadence_6hz_db || '-'} / ${r.mod5_ratio || '-'}`
+        : '-';
       const cells = [
-        r.timestamp, r.label, r.build_ver, r.engine_text_sha8, r.engine_mode, tun, r.clip_sha8,
-        r.pre_b3_int, r.post_b3_int, r.post_b3_ratio, r.post_lag1, r.post_8x8_db, r.pre_hf_lap,
-        r.verdict, r.mask_present, (r.notes || '').replace(/\|/g, '/'),
+        r.timestamp, r.label, r.build_ver, r.engine_text_sha8, r.engine_mode, tun, r.vp8_profile || '-',
+        r.pre_b3_int, r.post_b3_int, r.post_b3_ratio, r.post_lag1, r.post_8x8_db, cad,
+        r.liveness_status || '-', r.pdf_checks || '-', r.verdict, r.mask_present, r.run_folder || '-',
+        (r.notes || '').replace(/\|/g, '/'),
       ].map((v) => v || '-');
       lines.push('| ' + cells.join(' | ') + ' |');
     }
@@ -190,4 +324,4 @@ class RunStore {
   }
 }
 
-module.exports = { RunStore, CSV_FIELDS };
+module.exports = { RunStore, CSV_FIELDS, formatFolderTimestamp, slugifyLabel };

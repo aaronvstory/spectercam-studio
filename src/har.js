@@ -40,6 +40,123 @@ function safePreview(text, limit = 140) {
   return text.length > limit ? text.slice(0, limit) + '...[truncated]' : text;
 }
 
+const DETECT_EVENT_RE = /^(?:detect|liveness|mask|face_detect|facedetect|spoof|biometric_liveness)$/i;
+
+function extractMaskFromPayload(payload, evName) {
+  if (payload === null || payload === undefined) return evName || null;
+  if (typeof payload === 'string' || typeof payload === 'number' || typeof payload === 'boolean') {
+    return String(payload);
+  }
+  if (typeof payload === 'object') {
+    const directKeys = ['mask', 'detectMask', 'detect_mask', 'bitmask', 'bits', 'code'];
+    for (const k of directKeys) {
+      if (payload[k] !== undefined && payload[k] !== null && typeof payload[k] !== 'object') {
+        return String(payload[k]);
+      }
+    }
+    if (payload.data && typeof payload.data === 'object') {
+      const nested = extractMaskFromPayload(payload.data, null);
+      if (nested !== null) return nested;
+    }
+    if (payload.detect && typeof payload.detect === 'object') {
+      const nested = extractMaskFromPayload(payload.detect, null);
+      if (nested !== null) return nested;
+    }
+    if (typeof payload.detect === 'string' || typeof payload.detect === 'number') {
+      return String(payload.detect);
+    }
+    if (payload.liveness !== undefined && payload.liveness !== null) {
+      if (typeof payload.liveness === 'object') {
+        const st = payload.liveness.mask || payload.liveness.status || payload.liveness.state || payload.liveness.result;
+        if (st !== undefined && st !== null) return String(st);
+      } else {
+        return `liveness:${payload.liveness}`;
+      }
+    }
+    const stateKeys = ['status', 'state', 'result', 'verdict', 'stage'];
+    for (const k of stateKeys) {
+      if (payload[k] !== undefined && payload[k] !== null && typeof payload[k] !== 'object') {
+        return String(payload[k]);
+      }
+    }
+    return safePreview(JSON.stringify(payload), 64);
+  }
+  return null;
+}
+
+// Parse Socket.IO (42["event", payload], 42/ns,["event", payload]) and plain JSON
+// WebSocket messages for detect / liveness / mask events.
+function parseWsDetectMessage(data) {
+  if (typeof data !== 'string' || !data) {
+    return { evName: null, evPayload: null, isDetect: false, mask: null, liveness: null };
+  }
+  let evName = null;
+  let evPayload = null;
+  let isDetect = false;
+  let mask = null;
+  let liveness = null;
+
+  // Socket.IO v3/v4 event packet: 42["event", ...] or 42/namespace,["event", ...]
+  const sioMatch = /^42(?:\/[^,\[]+,)?(\[[\s\S]*\])$/.exec(data);
+  if (sioMatch) {
+    try {
+      const arr = JSON.parse(sioMatch[1]);
+      if (Array.isArray(arr) && arr.length) {
+        evName = String(arr[0]);
+        evPayload = arr.length > 1 ? arr[1] : null;
+        if (DETECT_EVENT_RE.test(evName)) {
+          isDetect = true;
+          mask = extractMaskFromPayload(evPayload, evName);
+          if (evPayload && typeof evPayload === 'object' && evPayload.liveness !== undefined) {
+            liveness = evPayload.liveness;
+          } else if (evName.toLowerCase() === 'liveness') {
+            liveness = evPayload;
+          }
+        }
+      }
+    } catch (_) {}
+  } else {
+    const trimmed = data.trimStart();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const kind = parsed.event || parsed.type || parsed.action || parsed.topic || parsed.cmd || null;
+          if (kind) evName = String(kind);
+          evPayload = parsed.data !== undefined ? parsed.data : parsed;
+          const hasDetectKey =
+            (evName && DETECT_EVENT_RE.test(evName)) ||
+            parsed.detect !== undefined ||
+            parsed.liveness !== undefined ||
+            parsed.mask !== undefined ||
+            parsed.detectMask !== undefined ||
+            parsed.detect_mask !== undefined;
+          if (hasDetectKey) {
+            isDetect = true;
+            if (!evName) {
+              evName = parsed.liveness !== undefined ? 'liveness' : (parsed.detect !== undefined ? 'detect' : 'mask');
+            }
+            mask = extractMaskFromPayload(parsed, evName);
+            if (parsed.liveness !== undefined) liveness = parsed.liveness;
+            else if (parsed.data && typeof parsed.data === 'object' && parsed.data.liveness !== undefined) {
+              liveness = parsed.data.liveness;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  // Fallback for truncated or non-standard detect frames
+  if (!isDetect && data.slice(0, 48).includes('"detect"')) {
+    isDetect = true;
+    evName = evName || 'detect';
+    mask = safePreview(data, 64);
+  }
+
+  return { evName, evPayload, isDetect, mask, liveness };
+}
+
 function summarizeSdp(sdpLines) {
   const codecs = [];
   const bitrates = [];
@@ -108,6 +225,7 @@ function analyzeHarFile(harPath) {
   const detectTimeline = [];
   const sdpLines = [];
   const constraints = {};
+  let totalWsFrames = 0;
 
   entries.forEach((e, idx) => {
     const req = e.request || {};
@@ -159,30 +277,25 @@ function analyzeHarFile(harPath) {
 
     const wsMsgs = e._webSocketMessages || e.webSocketMessages || [];
     for (const wm of wsMsgs) {
+      totalWsFrames++;
       let wRel = relS;
       if (typeof wm.time === 'number') {
         const wMs = wm.time < 1e12 ? wm.time * 1000 : wm.time;
         wRel = t0Ms !== null ? Number(((wMs - t0Ms) / 1000).toFixed(3)) : 0;
       }
       const data = typeof wm.data === 'string' ? wm.data : '';
-      let evName = null, evPayload = null;
-      if (data.startsWith('42[')) {
-        try {
-          const arr = JSON.parse(data.slice(2));
-          if (Array.isArray(arr) && arr.length) {
-            evName = String(arr[0]);
-            evPayload = arr.length > 1 ? arr[1] : null;
-          }
-        } catch (_) {}
-      }
-      if (evName === 'detect' || data.slice(0, 32).includes('"detect"')) {
+      const parsedWs = parseWsDetectMessage(data);
+      const { evName, evPayload } = parsedWs;
+      if (parsedWs.isDetect) {
         detectTimeline.push({
           t_s: wRel,
           dir: wm.type || 'receive',
-          mask: evPayload !== null ? String(evPayload) : safePreview(data, 64),
+          event: evName || 'detect',
+          mask: parsedWs.mask !== null ? String(parsedWs.mask) : safePreview(data, 64),
+          ...(parsedWs.liveness !== null ? { liveness: parsedWs.liveness } : {}),
         });
       }
-      if (evName && evName !== 'detect' && evPayload && typeof evPayload === 'object') {
+      if (evName && !parsedWs.isDetect && evPayload && typeof evPayload === 'object') {
         extractConstraints(evPayload, constraints);
       }
       if (wsTimeline.length < 400) {
@@ -200,24 +313,30 @@ function analyzeHarFile(harPath) {
   let prev = null;
   for (const item of detectTimeline) {
     if (item.mask !== prev) {
-      transitions.push({ t_s: item.t_s, mask: item.mask });
+      transitions.push({ t_s: item.t_s, mask: item.mask, event: item.event || 'detect' });
       prev = item.mask;
     }
   }
   const segments = buildDetectSegments(detectTimeline);
+  const firstTs = detectTimeline.length ? detectTimeline[0].t_s : null;
+  const lastTs = detectTimeline.length ? detectTimeline[detectTimeline.length - 1].t_s : null;
+  const totalDurS = (firstTs !== null && lastTs !== null)
+    ? Number(Math.max(0, lastTs - firstTs).toFixed(3))
+    : 0;
 
   return {
     file: path.basename(harPath),
     source_path: harPath,
     entry_count: entries.length,
-    ws_frame_count: wsTimeline.length,
+    ws_frame_count: totalWsFrames,
     requests: requests.slice(0, 200),
     ws_timeline: wsTimeline.slice(0, 200),
-    detect_timeline: detectTimeline.slice(0, 300),
+    detect_timeline: detectTimeline.slice(0, 2000),
     detect_summary: {
       total_frames: detectTimeline.length,
-      first_t_s: detectTimeline.length ? detectTimeline[0].t_s : null,
-      last_t_s: detectTimeline.length ? detectTimeline[detectTimeline.length - 1].t_s : null,
+      first_t_s: firstTs,
+      last_t_s: lastTs,
+      total_duration_s: totalDurS,
       transitions,
       segments,
     },
@@ -284,4 +403,4 @@ function exportRedactedHar(srcPath, destPath) {
   return stats;
 }
 
-module.exports = { analyzeHarFile, redactHarObject, exportRedactedHar, summarizeSdp, buildDetectSegments };
+module.exports = { analyzeHarFile, redactHarObject, exportRedactedHar, summarizeSdp, buildDetectSegments, parseWsDetectMessage };

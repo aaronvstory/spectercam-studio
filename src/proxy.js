@@ -11,11 +11,16 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const tls = require('tls');
+const zlib = require('zlib');
 const forge = require('node-forge');
 const QRCode = require('qrcode');
+const { parseWsDetectMessage } = require('./har');
+const PKG_VERSION = (() => {
+  try { return require('../package.json').version || '1.2.0'; } catch (_) { return '1.2.0'; }
+})();
 
 const MAX_BODY_CAPTURE = 256 * 1024;
-const MAX_WS_TEXT = 64 * 1024;
+const MAX_WS_TEXT = 128 * 1024;
 
 function getLanIp() {
   const ifaces = os.networkInterfaces();
@@ -140,13 +145,15 @@ function createHostCert(hostname, ca) {
   };
 }
 
-// Standards-compliant incremental RFC 6455 WebSocket frame tap (non-invasive).
+// Standards-compliant incremental RFC 6455 + RFC 7692 (permessage-deflate) WebSocket frame tap.
 class WsFrameTap {
   constructor(onTextFrame) {
     this.onTextFrame = onTextFrame;
     this.buf = Buffer.alloc(0);
     this.fragChunks = [];
+    this.fragBytes = 0;
     this.inTextFrag = false;
+    this.fragCompressed = false;
   }
 
   push(chunk) {
@@ -156,6 +163,7 @@ class WsFrameTap {
       const b0 = this.buf[0];
       const b1 = this.buf[1];
       const fin = (b0 & 0x80) !== 0;
+      const rsv1 = (b0 & 0x40) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       let len = b1 & 0x7f;
@@ -185,51 +193,78 @@ class WsFrameTap {
           unmasked[i] = payload[i] ^ this.buf[maskOff + (i & 3)];
         }
         payload = unmasked;
+      } else {
+        payload = Buffer.from(payload);
       }
-      this.buf = this.buf.subarray(off + len);
+      this.buf = (off + len < this.buf.length)
+        ? Buffer.from(this.buf.subarray(off + len))
+        : Buffer.alloc(0);
+
+      // Control frames (0x8 close, 0x9 ping, 0xA pong) may be interleaved inside fragmented messages
+      if (opcode >= 0x8) continue;
 
       if (opcode === 0x1) { // Text frame
         if (fin) {
-          this._emit(payload);
-        } else {
-          this.inTextFrag = true;
-          this.fragChunks = [Buffer.from(payload)];
-        }
-      } else if (opcode === 0x0 && this.inTextFrag) { // Continuation
-        this.fragChunks.push(Buffer.from(payload));
-        if (fin) {
-          const joined = Buffer.concat(this.fragChunks);
           this.inTextFrag = false;
           this.fragChunks = [];
-          this._emit(joined);
+          this.fragBytes = 0;
+          this.fragCompressed = false;
+          this._emit(payload, rsv1);
+        } else {
+          this.inTextFrag = true;
+          this.fragCompressed = rsv1;
+          this.fragChunks = [payload];
+          this.fragBytes = payload.length;
         }
+      } else if (opcode === 0x0 && this.inTextFrag) { // Continuation frame
+        if (this.fragBytes < MAX_WS_TEXT * 2) {
+          this.fragChunks.push(payload);
+          this.fragBytes += payload.length;
+        }
+        if (fin) {
+          const joined = Buffer.concat(this.fragChunks);
+          const wasCompressed = this.fragCompressed;
+          this.inTextFrag = false;
+          this.fragChunks = [];
+          this.fragBytes = 0;
+          this.fragCompressed = false;
+          this._emit(joined, wasCompressed);
+        }
+      } else if (opcode === 0x2) { // Binary frame resets any stale text fragment state
+        this.inTextFrag = false;
+        this.fragChunks = [];
+        this.fragBytes = 0;
+        this.fragCompressed = false;
       }
     }
   }
 
-  _emit(buf) {
+  _emit(buf, compressed = false) {
     if (!this.onTextFrame) return;
-    const text = buf.length > MAX_WS_TEXT
-      ? buf.subarray(0, MAX_WS_TEXT).toString('utf8')
-      : buf.toString('utf8');
+    let out = buf;
+    if (compressed && out.length) {
+      try {
+        // RFC 7692 Section 7.2.2: append 0x00 0x00 0xff 0xff flush tail before raw inflate
+        const withTail = Buffer.concat([out, Buffer.from([0x00, 0x00, 0xff, 0xff])]);
+        out = zlib.inflateRawSync(withTail);
+      } catch (_) {
+        try {
+          out = zlib.inflateRawSync(out);
+        } catch (__) {
+          // Leave raw buffer if stream uses sliding-window context takeover
+        }
+      }
+    }
+    const text = out.length > MAX_WS_TEXT
+      ? out.subarray(0, MAX_WS_TEXT).toString('utf8')
+      : out.toString('utf8');
     this.onTextFrame(text);
   }
 }
 
 function isDetectMessage(text) {
-  if (typeof text !== 'string') return null;
-  if (text.startsWith('42[')) {
-    try {
-      const arr = JSON.parse(text.slice(2));
-      if (Array.isArray(arr) && arr[0] === 'detect') {
-        return arr.length > 1 ? String(arr[1]) : 'detect';
-      }
-    } catch (_) {}
-  }
-  if (text.slice(0, 48).includes('"detect"')) {
-    return text.slice(0, 48);
-  }
-  return null;
+  const parsed = parseWsDetectMessage(text);
+  return parsed.isDetect ? (parsed.mask || parsed.evName || 'detect') : null;
 }
 
 function headersObjToHar(headers) {
@@ -419,7 +454,7 @@ class CaptureProxy extends EventEmitter {
     const harObj = {
       log: {
         version: '1.2',
-        creator: { name: 'SpecterCam Studio', version: '1.1.0' },
+        creator: { name: 'SpecterCam Studio', version: PKG_VERSION },
         entries: this.entries.slice(),
       },
     };
@@ -691,9 +726,11 @@ class CaptureProxy extends EventEmitter {
 
     const wsUrl = `${isTls ? 'wss' : 'ws'}://${targetHost}${(isTls && targetPort === 443) || (!isTls && targetPort === 80) ? '' : ':' + targetPort}${reqPath}`;
     const wsMessages = [];
+    let respHeaders = [];
     let entry = null;
 
-    if (this.recording) {
+    const ensureEntry = () => {
+      if (entry || !this.recording) return;
       entry = {
         startedDateTime,
         time: 0,
@@ -711,7 +748,7 @@ class CaptureProxy extends EventEmitter {
           status: 101,
           statusText: 'Switching Protocols',
           httpVersion: 'HTTP/1.1',
-          headers: [],
+          headers: respHeaders,
           cookies: [],
           content: { size: 0, mimeType: 'application/octet-stream' },
           redirectURL: '',
@@ -726,10 +763,13 @@ class CaptureProxy extends EventEmitter {
       this.stats.requests++;
       this.stats.wsConnections++;
       this._emitStatsSoon();
-    }
+    };
+
+    if (this.recording) ensureEntry();
 
     const recordFrame = (dir, text) => {
       if (!this.recording) return;
+      ensureEntry();
       wsMessages.push({
         type: dir,
         time: Number((Date.now() / 1000).toFixed(3)),
@@ -766,15 +806,22 @@ class CaptureProxy extends EventEmitter {
         const k = req.rawHeaders[i];
         const v = req.rawHeaders[i + 1];
         if (/^proxy-/i.test(k)) continue;
+        // Disable permessage-deflate negotiation while recording so frames stay uncompressed
+        // (WsFrameTap still inflates RSV1=1 compressed frames if a server compresses anyway).
+        if (this.recording && /^sec-websocket-extensions$/i.test(k)) continue;
         hdrLines.push(`${k}: ${v}`);
       }
       upSock.write(hdrLines.join('\r\n') + '\r\n\r\n');
-      if (head && head.length) upSock.write(head);
 
       const clientTap = new WsFrameTap((txt) => recordFrame('send', txt));
       const serverTap = new WsFrameTap((txt) => recordFrame('receive', txt));
       let serverHandshook = false;
       let handshakeBuf = Buffer.alloc(0);
+
+      if (head && head.length) {
+        upSock.write(head);
+        clientTap.push(head);
+      }
 
       upSock.on('data', (chunk) => {
         clientSock.write(chunk);
@@ -783,6 +830,16 @@ class CaptureProxy extends EventEmitter {
           const idx = handshakeBuf.indexOf('\r\n\r\n');
           if (idx >= 0) {
             serverHandshook = true;
+            const hdrRaw = handshakeBuf.subarray(0, idx).toString('utf8');
+            const parsedHdrs = [];
+            for (const line of hdrRaw.split('\r\n').slice(1)) {
+              const ci = line.indexOf(':');
+              if (ci > 0) {
+                parsedHdrs.push({ name: line.slice(0, ci).trim(), value: line.slice(ci + 1).trim() });
+              }
+            }
+            respHeaders = parsedHdrs;
+            if (entry) entry.response.headers = parsedHdrs;
             const rest = handshakeBuf.subarray(idx + 4);
             handshakeBuf = Buffer.alloc(0);
             if (rest.length) serverTap.push(rest);

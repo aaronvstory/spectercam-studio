@@ -13,10 +13,10 @@ const har = require('../src/har');
 const device = require('../src/device');
 const updater = require('../src/updater');
 const { CaptureProxy, createHostCert, ensureCa } = require('../src/proxy');
-const { CameraTesterServer } = require('../src/tester');
+const { CameraTesterServer, buildTesterHtml, TESTER_PRESETS } = require('../src/tester');
 const { RunStore } = require('../src/store');
 
-function makeSyntheticDump(outPath, nFrames = 12, w = 160, h = 120) {
+function makeSyntheticDump(outPath, nFrames = 12, w = 160, h = 120, { fps = 15, holdMod5 = false } = {}) {
   const ysz = w * h, uvsz = w * (h >> 1);
   const chunks = [];
   let seed = 0x12345678;
@@ -24,10 +24,17 @@ function makeSyntheticDump(outPath, nFrames = 12, w = 160, h = 120) {
     seed ^= (seed << 13); seed ^= (seed >>> 17); seed ^= (seed << 5);
     return (seed >>> 0) & 0xff;
   };
+  const stepNs = Math.round(1e9 / fps);
+  let srcIdx = 0;
   for (let i = 0; i < nFrames; i++) {
+    // When holdMod5=true, simulate 24->30 sample-and-hold (every 5th transition repeats previous base image
+    // while still adding fresh independent grain so zero_diff_frames === 0!)
+    if (i > 0 && !(holdMod5 && (i % 5 === 0))) {
+      srcIdx++;
+    }
     const hdr = Buffer.alloc(128);
-    hdr.writeBigUInt64LE(BigInt((i + 1) * 66666667), 0);
-    hdr.writeBigUInt64LE(BigInt((i + 1) * 66666667), 8);
+    hdr.writeBigUInt64LE(BigInt((i + 1) * stepNs), 0);
+    hdr.writeBigUInt64LE(BigInt((i + 1) * stepNs), 8);
     hdr.writeUInt32LE(w, 16);
     hdr.writeUInt32LE(h, 20);
     hdr.writeUInt32LE(0x34323076, 24); // '420v'
@@ -36,10 +43,16 @@ function makeSyntheticDump(outPath, nFrames = 12, w = 160, h = 120) {
     hdr.write('ITU_R_709_2', 64, 'utf8');
     hdr.write('ITU_R_601_4', 96, 'utf8');
     const y = Buffer.alloc(ysz);
-    for (let p = 0; p < ysz; p++) {
-      const base = 60 + ((p % w) >> 2);
-      const d = (nextByte() % 5) - 2;
-      y[p] = Math.max(16, Math.min(235, base + d));
+    const shiftX = (srcIdx * 4) % w;
+    for (let r = 0; r < h; r++) {
+      for (let c = 0; c < w; c++) {
+        const p = r * w + c;
+        // Moving low-frequency spatial pattern so real motion changes 4x4 block means
+        const wave = Math.round(28 * Math.sin((2 * Math.PI * (c + shiftX)) / 48) + 18 * Math.cos((2 * Math.PI * (r + srcIdx * 2)) / 64));
+        const base = 110 + wave;
+        const d = (nextByte() % 5) - 2; // fresh per-frame grain
+        y[p] = Math.max(16, Math.min(235, base + d));
+      }
     }
     const uv = Buffer.alloc(uvsz, 128);
     chunks.push(hdr, y, uv);
@@ -74,7 +87,44 @@ async function runTests() {
     assert.strictEqual(baseVerdict.tone, 'pass');
     assert.strictEqual(baseVerdict.passCount, 5);
     assert.strictEqual(baseVerdict.checks.length, 5);
-    console.log('PASS bench (pre + deterministic post-VP8 + async parity + oracle verdict)');
+    assert.ok(Array.isArray(baseVerdict.ratios) && baseVerdict.ratios.length >= 10, 'expected exact ratios on every metric');
+    assert.strictEqual(baseVerdict.ratios.find((r) => r.key === 'post_b3_int').ratioText, '1.00×');
+    console.log('PASS bench (pre + deterministic post-VP8 + async parity + oracle verdict + ratios)');
+
+    // 1b. Dual VP8 profiles (Ingest 480x640@30 936k + Legacy 640x480@15 1000k) & Bench #2 periodic-hold cadence
+    assert.strictEqual(bench.VP8_PROFILES.ingest.width, 480);
+    assert.strictEqual(bench.VP8_PROFILES.ingest.height, 640);
+    assert.strictEqual(bench.VP8_PROFILES.ingest.fps, 30);
+    assert.strictEqual(bench.VP8_PROFILES.ingest.bitrate, '936k');
+    assert.strictEqual(bench.VP8_PROFILES.ingest.frames, 155);
+    assert.strictEqual(bench.VP8_PROFILES.legacy.width, 640);
+    assert.strictEqual(bench.VP8_PROFILES.legacy.height, 480);
+    assert.strictEqual(bench.VP8_PROFILES.legacy.fps, 15);
+    assert.strictEqual(bench.VP8_PROFILES.legacy.bitrate, '1000k');
+    assert.strictEqual(bench.VP8_PROFILES.legacy.frames, 60);
+
+    const clean30Path = path.join(tmpDir, 'clean30.bin');
+    makeSyntheticDump(clean30Path, 40, 160, 120, { fps: 30, holdMod5: false });
+    const clean30 = await bench.benchDumpFileAsync(clean30Path, { baseline, profile: 'ingest', runVp8: true });
+    assert.strictEqual(clean30.vp8_profile, 'ingest');
+    assert.strictEqual(clean30.post_vp8.bitrate, '936k');
+    assert.strictEqual(clean30.post_vp8.fps, 30);
+    assert.strictEqual(clean30.bench2.zero_diff_frames, 0);
+    assert.strictEqual(clean30.bench2.periodic_hold_detected, false, `false positive hold on clean 30fps: ${JSON.stringify(clean30.bench2)}`);
+    assert.strictEqual(clean30.bench2.pass, true);
+
+    const hold24to30Path = path.join(tmpDir, 'hold24to30.bin');
+    makeSyntheticDump(hold24to30Path, 45, 160, 120, { fps: 30, holdMod5: true });
+    const holdRes = await bench.benchDumpFileAsync(hold24to30Path, { baseline, profile: 'ingest', runVp8: false });
+    assert.strictEqual(holdRes.bench2.zero_diff_frames, 0, 'grain must prevent zero_diff_frames > 0');
+    assert.ok(holdRes.bench2.mad_6hz_db >= 6.0, `expected 6Hz peak >= 6 dB, got ${holdRes.bench2.mad_6hz_db}`);
+    assert.ok(holdRes.bench2.mod5_min_ratio <= 0.70, `expected mod5_min_ratio <= 0.70, got ${holdRes.bench2.mod5_min_ratio}`);
+    assert.ok(holdRes.bench2.hold_dup_frames >= 6, `expected >= 6 hold dups, got ${holdRes.bench2.hold_dup_frames}`);
+    assert.strictEqual(holdRes.bench2.periodic_hold_detected, true, 'must flag 24->30 sample-and-hold even with grain');
+    assert.strictEqual(holdRes.bench2.pass, false);
+    const holdVerdict = bench.evaluateOracleVerdict(holdRes, baseline);
+    assert.strictEqual(holdVerdict.checks.find((c) => c.id === 'cadence').status, 'fail');
+    console.log('PASS bench (Ingest/Legacy VP8 profiles + Bench #2 periodic-hold 24->30 detection under grain)');
 
     // 2. HAR offline analyzer + visual detect segments + SDP summary + redacted HAR export
     const harPath = path.join(tmpDir, 'sample.har');
@@ -158,15 +208,31 @@ async function runTests() {
       verdict: 'PASS', mask_present: 'yes', notes: 'comma, "quoted", pipe|ok',
     });
     assert.strictEqual(store.listRows().length, 2);
-    const upd = store.updateRow('run01_test', { verdict: 'RETRY', notes: 'updated note' });
+    const upd = store.updateRow('run01_test', { verdict: 'RETRY', notes: 'updated note', liveness_status: 'FAIL', pdf_checks: '10 / 11' });
     assert.strictEqual(upd.verdict, 'RETRY');
     assert.strictEqual(upd.notes, 'updated note');
+    assert.strictEqual(upd.liveness_status, 'FAIL');
+    assert.strictEqual(upd.pdf_checks, '10 / 11');
+    const folderObj = store.createRunFolder('run01_test');
+    store.updateRow('run01_test', { run_folder: folderObj.folderName });
+    fs.writeFileSync(path.join(folderObj.folderPath, 'oracle.json'), '{}');
+    fs.writeFileSync(path.join(folderObj.folderPath, 'vendor_report.pdf'), '%PDF-1.4');
+    const arts = store.hasArtifacts('run01_test');
+    assert.strictEqual(arts.folder, true);
+    assert.strictEqual(arts.json, true);
+    assert.strictEqual(arts.pdf, true);
+    const exportMirror = path.join(tmpDir, 'export-mirror');
+    const mirrored = store.mirrorToExportDir(exportMirror, folderObj.folderName);
+    assert.ok(mirrored && fs.existsSync(path.join(mirrored, 'oracle.json')));
+    assert.ok(fs.existsSync(path.join(exportMirror, 'manifest.csv')));
+    assert.ok(fs.existsSync(path.join(exportMirror, 'manifest.md')));
     const blockedDel = store.deleteRow('sensor_arm0');
     assert.strictEqual(blockedDel.ok, false);
     const delRes = store.deleteRow('run01_test');
     assert.strictEqual(delRes.ok, true);
+    assert.strictEqual(fs.existsSync(folderObj.folderPath), false, 'deleteRow must remove run folder');
     assert.strictEqual(store.listRows().length, 1);
-    console.log('PASS store (seed + append + update + delete + baseline protection)');
+    console.log('PASS store (seed + run folder + export mirror + PDF manifest cols + delete + baseline protection)');
 
     // 4. Device helpers (Mach-O SHA-256 fallback + friendly iPhone model + SSH host:port target parsing)
     const sha = device.machoTextSha256(Buffer.from('spectercam-studio-test'));
@@ -374,7 +440,15 @@ async function runTests() {
     assert.strictEqual(parsedProxyHar.detect_summary.transitions[2].mask, '11111');
     console.log('PASS proxy (local CA + QR + HTTPS + WSS frame tap -> HAR -> har.js)');
 
-    // 7. Built-in CameraTesterServer E2E (HTTPS + localhost /tester + live WebSocket telemetry)
+    // 7. Built-in CameraTesterServer E2E (480x640@30 portrait ingest preset + HTTPS + localhost /ws telemetry)
+    assert.strictEqual(TESTER_PRESETS['480x640@30'].width, 480);
+    assert.strictEqual(TESTER_PRESETS['480x640@30'].height, 640);
+    assert.strictEqual(TESTER_PRESETS['480x640@30'].frameRate, 30);
+    assert.strictEqual(TESTER_PRESETS['480x640@30'].portrait, true);
+    const testerHtmlDirect = buildTesterHtml();
+    assert.ok(testerHtmlDirect.includes('data-preset="480x640@30"'), 'must include 480x640@30 ingest preset button');
+    assert.ok(testerHtmlDirect.includes("let preset = '480x640@30'"), '480x640@30 must be the default active preset');
+
     const testerSrv = new CameraTesterServer();
     const tSt = await testerSrv.start({ httpsPort: 0, httpPort: 0, caDir });
     assert.strictEqual(tSt.running, true);
