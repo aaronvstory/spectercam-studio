@@ -1,0 +1,61 @@
+{
+  "name": "spectercam-studio",
+  "version": "1.0.0",
+  "description": "Cross-platform Capture Runner and Offline Video Pipeline Oracle for macOS and Windows",
+  "author": "SpecterCam",
+  "repository": "https://github.com/aaronvstory/spectercam-studio",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/bench.test.js",
+    "build:mac": "electron-builder --mac --publish never",
+    "build:win": "electron-builder --win --publish never"
+  },
+  "dependencies": {
+    "ffmpeg-static": "^5.2.0"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.spectercam.studio",
+    "productName": "SpecterCam Studio",
+    "copyright": "Copyright © 2026 SpecterCam",
+    "publish": null,
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/ffmpeg-static/**"
+    ],
+    "mac": {
+      "icon": "assets/icon.png",
+      "category": "public.app-category.developer-tools",
+      "target": [
+        { "target": "dmg", "arch": ["arm64"] },
+        { "target": "zip", "arch": ["arm64"] }
+      ],
+      "artifactName": "SpecterCam-Studio-${version}-mac-${arch}.${ext}"
+    },
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        { "target": "nsis", "arch": ["x64"] },
+        { "target": "portable", "arch": ["x64"] }
+      ],
+      "artifactName": "SpecterCam-Studio-${version}-win-${arch}-${target}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    }
+  }
+}

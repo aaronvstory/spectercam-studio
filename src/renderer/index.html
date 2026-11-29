@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;">
+<title>SpecterCam Studio</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="titlebar" id="titlebar">
+  <div class="tb-left">
+    <span class="tb-mark">◎</span>
+    <span class="tb-title">SpecterCam <b>Studio</b></span>
+    <span class="tb-ver" id="app_ver">v1.0.0</span>
+  </div>
+  <div class="tabs">
+    <button class="tab on" data-tab="capture">Capture Runner</button>
+    <button class="tab" data-tab="oracle">Oracle Analyzer</button>
+    <button class="tab" data-tab="ledger">Run Manifest</button>
+  </div>
+  <div class="tb-right">
+    <button class="btn sm" id="btn_open_runs">Runs Folder</button>
+  </div>
+</div>
+
+<div class="shell">
+  <div class="devbar">
+    <div class="dev-items">
+      <div class="kv"><span>Phone</span><b id="d_ip">Not set</b></div>
+      <div class="kv"><span>Build</span><b id="d_ver">-</b></div>
+      <div class="kv"><span>__text</span><b id="d_sha">-</b></div>
+      <div class="kv"><span>Mode</span><span id="d_mode" class="pill p-dim">idle</span></div>
+      <div class="kv"><span>pg/ct/ll/gr/mir</span><b id="d_tun">-</b></div>
+      <div class="kv"><span>Clip</span><b id="d_clip">-</b></div>
+    </div>
+    <button class="btn sm" id="btn_probe">Probe Phone</button>
+  </div>
+
+  <!-- TAB 1: CAPTURE RUNNER -->
+  <section class="pane on" id="pane_capture">
+    <div class="grid2">
+      <div class="card">
+        <h2>Timed Capture <span id="cap_state" class="pill p-dim">IDLE</span></h2>
+        <div class="presets">
+          <button class="btn sm" data-preset="control_real" data-verdict="control">Control (Real Cam)</button>
+          <button class="btn sm" data-preset="run01_vcam" data-verdict="pending">VCam Run 1</button>
+          <button class="btn sm" data-preset="run02_vcam" data-verdict="pending">VCam Run 2</button>
+          <button class="btn sm" data-preset="run03_vcam" data-verdict="pending">VCam Run 3</button>
+        </div>
+
+        <div class="timer-box" id="timer_box">
+          <div class="clock" id="clock">00:00.0</div>
+          <div class="clock-sub" id="clock_sub">Click Start right as the live run begins on the device</div>
+          <div class="timer-actions">
+            <button class="btn primary" id="btn_start">Start Capture</button>
+            <button class="btn danger" id="btn_stop" disabled>Stop &amp; Mark Time</button>
+            <button class="btn" id="btn_reset">Reset</button>
+          </div>
+        </div>
+
+        <div class="row2">
+          <label class="fld"><span>Run Label</span><input type="text" id="f_label" value="run01_vcam" placeholder="run01_vcam"></label>
+          <label class="fld"><span>Device IP (SSH)</span><input type="text" id="f_ip" placeholder="192.168.1.100"></label>
+        </div>
+        <div class="row2">
+          <label class="fld"><span>SSH Key Path</span><input type="text" id="f_key" placeholder="~/.ssh/id_ed25519"></label>
+          <label class="fld"><span>VP8 Bench Bitrate</span><input type="text" id="f_bitrate" value="1000k"></label>
+        </div>
+        <div class="row2">
+          <div class="fld">
+            <span class="fld-lbl">Verdict</span>
+            <div class="pills-pick" id="pick_verdict">
+              <button class="pp ok" data-v="PASS">PASS</button>
+              <button class="pp bad" data-v="FAIL">FAIL</button>
+              <button class="pp" data-v="control">Control</button>
+              <button class="pp on" data-v="pending">Pending</button>
+            </div>
+          </div>
+          <div class="fld">
+            <span class="fld-lbl">Detect Mask Captured?</span>
+            <div class="pills-pick" id="pick_mask">
+              <button class="pp" data-v="yes">Yes</button>
+              <button class="pp on" data-v="no">No</button>
+              <button class="pp" data-v="na">N/A</button>
+            </div>
+          </div>
+        </div>
+        <label class="fld"><span>Notes</span><input type="text" id="f_notes" placeholder="Lighting, smile timing, observations..."></label>
+        <div class="save-bar">
+          <button class="btn primary" id="btn_save">Save Run to Manifest</button>
+          <label class="chk"><input type="checkbox" id="f_arm_dump"> Arm 60-frame NV12 dump on Start (DEV engine)</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Attach Run Artifacts (Optional)</h2>
+        <div class="drop" id="drop_bin">
+          <b>NV12 Frame Dump (.bin)</b>
+          <div class="drop-sub" id="bin_name">Click or drop a .bin dump to compute Pre + Deterministic Post-VP8 + HF metrics</div>
+        </div>
+        <div class="drop" id="drop_har">
+          <b>Offline HAR Archive (.har)</b>
+          <div class="drop-sub" id="har_name">Click or drop an exported .har file for request, SDP, and detect timeline</div>
+        </div>
+        <h2 style="margin-top:16px;">Activity Log</h2>
+        <div class="prebox" id="cap_log">Ready. Enter your phone IP (optional) and click Probe Phone, or drop a .bin/.har artifact directly.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: ORACLE ANALYZER -->
+  <section class="pane" id="pane_oracle">
+    <div class="card" style="margin-bottom:14px;">
+      <h2>
+        <span>Oracle Run Inspector &amp; Comparator</span>
+        <button class="btn sm" id="btn_quick_drop">Quick Inspect File (.bin / .har)</button>
+      </h2>
+      <div class="row2">
+        <label class="fld" style="margin:0;"><span>Primary Run (Run A)</span><select id="sel_runA"></select></label>
+        <label class="fld" style="margin:0;"><span>Compare Against (Run B)</span><select id="sel_runB"></select></label>
+      </div>
+    </div>
+
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-l">Post-VP8 Variance</div><div class="kpi-v" id="k_pb3">-</div><div class="kpi-m" id="k_ratio">ratio vs sensor</div></div>
+      <div class="kpi"><div class="kpi-l">Post-VP8 Lag-1</div><div class="kpi-v" id="k_lag">-</div><div class="kpi-m" id="k_lags">sensor baseline</div></div>
+      <div class="kpi"><div class="kpi-l">Post-VP8 8x8 FFT</div><div class="kpi-v" id="k_8x8">-</div><div class="kpi-m" id="k_8x8s">sensor baseline</div></div>
+      <div class="kpi"><div class="kpi-l">Pre HF Texture</div><div class="kpi-v" id="k_hf">-</div><div class="kpi-m" id="k_hfs">sensor baseline</div></div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>Sensor vs Run A vs Run B</h2>
+        <canvas id="cmp_chart" width="540" height="170" class="chart"></canvas>
+        <div class="tbl-wrap" style="margin-top:12px;">
+          <table>
+            <thead><tr><th>Metric</th><th>Sensor Arm-0</th><th>Run A</th><th>Run B</th></tr></thead>
+            <tbody id="ora_cmp_body"></tbody>
+          </table>
+        </div>
+        <h2 style="margin-top:16px;">HAR Media Constraints &amp; SDP</h2>
+        <div class="prebox" id="ora_sdp">No HAR attached to this run.</div>
+      </div>
+
+      <div class="card">
+        <h2>Detect Mask Transitions (HAR)</h2>
+        <div class="prebox" id="ora_detect" style="margin-bottom:14px;">No detect events in this run.</div>
+        <h2>HTTP Request Sequence (HAR)</h2>
+        <div class="tbl-wrap" style="max-height:300px;overflow:auto;">
+          <table>
+            <thead><tr><th>t (s)</th><th>Status</th><th>Method</th><th>Path</th><th>ms</th></tr></thead>
+            <tbody id="ora_req_body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: RUN MANIFEST LEDGER -->
+  <section class="pane" id="pane_ledger">
+    <div class="card">
+      <h2>
+        <span>Run Manifest Ledger</span>
+        <span style="display:flex;gap:6px;">
+          <button class="btn sm" id="btn_exp_csv">Export CSV</button>
+          <button class="btn sm" id="btn_exp_md">Export Markdown</button>
+        </span>
+      </h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr><th>Time</th><th>Label</th><th>Build / __text</th><th>pg/ct/ll/gr/mir</th><th>Clip</th><th>Pre b3</th><th>Post b3 (Ratio)</th><th>Post 8x8</th><th>HF Lap</th><th>Verdict</th><th>Mask</th><th>Notes</th></tr>
+          </thead>
+          <tbody id="ledger_body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>
