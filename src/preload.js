@@ -33,6 +33,7 @@ contextBridge.exposeInMainWorld('studio', {
 
   // Files & Runs
   pickFile: (opts) => ipcRenderer.invoke('studio:pickFile', opts),
+  pickFiles: (opts) => ipcRenderer.invoke('studio:pickFiles', opts),
   pickDirectory: (opts) => ipcRenderer.invoke('studio:pickDirectory', opts),
   pickSshKey: () => ipcRenderer.invoke('studio:pickSshKey'),
   openRunsDir: () => ipcRenderer.invoke('studio:openRunsDir'),
@@ -40,11 +41,13 @@ contextBridge.exposeInMainWorld('studio', {
   exportFile: (kind) => ipcRenderer.invoke('studio:exportFile', kind),
   exportRedactedHar: (srcPath) => ipcRenderer.invoke('studio:exportRedactedHar', srcPath),
   listRuns: () => ipcRenderer.invoke('studio:listRuns'),
+  getPassFailSummary: () => ipcRenderer.invoke('studio:getPassFailSummary'),
   saveRun: (payload) => ipcRenderer.invoke('studio:saveRun', payload),
   updateRun: (label, patch) => ipcRenderer.invoke('studio:updateRun', { label, patch }),
   deleteRun: (label) => ipcRenderer.invoke('studio:deleteRun', label),
   analyzeRun: (label) => ipcRenderer.invoke('studio:analyzeRun', label),
   attachVendorPdf: (label, pdfPath) => ipcRenderer.invoke('studio:attachVendorPdf', { label, pdfPath }),
+  attachBundle: (label, filePaths) => ipcRenderer.invoke('studio:attachBundle', { label, filePaths }),
   reanalyzeProfile: (label, profile) => ipcRenderer.invoke('studio:reanalyzeProfile', { label, profile }),
   loadBaseline: () => ipcRenderer.invoke('studio:loadBaseline'),
   importQuickAnalyze: (filePath) => ipcRenderer.invoke('studio:importQuickAnalyze', { filePath }),

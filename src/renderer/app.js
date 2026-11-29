@@ -32,6 +32,10 @@
     currentA: null,
     currentB: null,
     activeHarSource: null,
+    passFailData: null,
+    pfPassLabel: '',
+    pfFailLabel: '',
+    pfShowExcluded: false,
     // Updater state
     update: { state: 'idle' },
   };
@@ -49,6 +53,14 @@
     const m = Math.floor(s / 60);
     const d = Math.floor((ms % 1000) / 100);
     return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}.${d}`;
+  }
+
+  function isNum(v) {
+    return typeof v === 'number' && Number.isFinite(v);
+  }
+
+  function safeImageDataUrl(u) {
+    return typeof u === 'string' && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(u) ? u : '';
   }
 
   function fmtNum(v, digits = 3, suf = '') {
@@ -114,7 +126,9 @@
       v.classList.toggle('on', v.id === `view_${name}`);
     });
     closeDrawer();
-    if (name === 'analyze') {
+    if (name === 'passfail') {
+      loadPassFailView();
+    } else if (name === 'analyze') {
       if (!S.currentA && S.runs.length) {
         const preferred = S.runs[S.runs.length - 1];
         if (preferred) {
@@ -281,18 +295,30 @@
       badge.textContent = d.engine_mode;
       badge.className = `conn-badge ${isDev ? 'dev' : 'keyed'}`;
 
+      const srcLabel = d.source_path && d.source_path !== 'none'
+        ? `${d.source_mode || ''} · ${d.source_path.split('/').pop()}`
+        : (d.clip_name || 'none');
+      const shaShort = d.source_sha1 && d.source_sha1 !== 'none' && d.source_sha1 !== 'live'
+        ? d.source_sha1.slice(0, 8)
+        : (d.source_sha1 || d.clip_sha8 || '—');
+
       sideBody.innerHTML = `
         <div class="side-kv-list">
           <div class="side-kv"><span>Device</span><b>${esc(model)}</b></div>
           <div class="side-kv"><span>Build</span><b class="num">v${esc(d.build_ver)} (${esc(d.engine_mode)})</b></div>
           <div class="side-kv"><span>Engine Hash</span><b class="num">${esc(d.engine_text_sha8)}</b></div>
-          <div class="side-kv"><span>Active Clip</span><b class="num" title="${esc(d.clip_name)}">${esc(d.clip_name)}</b></div>
+          <div class="side-kv"><span>Playing Source</span><b class="num" title="${esc(d.source_path || d.clip_name)}">${esc(srcLabel)}</b></div>
         </div>
       `;
 
       const flagLabel = (name, val) => {
-        const isOn = val === '1';
-        const txt = val === '1' ? 'ON' : (val === '0' ? 'OFF' : val);
+        const isOn = val === '1' || val === '2' || val === '3';
+        const txt = val === '0' ? 'OFF' : (val === '1' ? 'ON' : (val === '2' || val === '3' ? `Lv ${val}` : val));
+        return `<span class="flag-chip${isOn ? ' on' : ''}">${name}: ${esc(txt)}</span>`;
+      };
+      const physLabel = (name, val) => {
+        const isOn = val === '1' || val === '2' || val === '3';
+        const txt = isOn ? `Lv ${val}` : (val === '0' || val === 'def' ? 'OFF' : val);
         return `<span class="flag-chip${isOn ? ' on' : ''}">${name}: ${esc(txt)}</span>`;
       };
 
@@ -306,7 +332,7 @@
           <span class="num" style="font-size:11.5px;color:var(--ink-3)">v${esc(d.build_ver)} · ${esc(d.engine_text_sha8)}</span>
         </div>
         <div class="dev-live-meta num">
-          <span>Clip: ${esc(d.clip_name)} (${esc(d.clip_sha8)})</span>
+          <span title="${esc(d.source_path || '')}">Source: ${esc(srcLabel)} (${esc(shaShort)})</span>
           <span>rtmpd: ${esc(d.svc_rtmpd || 'unknown')}</span>
           <span>bubble: ${esc(d.svc_bubble || 'idle')}</span>
         </div>
@@ -317,10 +343,17 @@
           ${flagLabel('Grain', d.grain)}
           ${flagLabel('Mirror', d.mirror)}
         </div>
-        <div class="mode-callout ${isDev ? 'dev' : 'keyed'}">
-          ${isDev
-            ? '<b>DEV build active.</b> Live network capture, telemetry, and automatic 60-frame NV12 dumps are all enabled.'
-            : '<b>Ship build (KEYED) detected.</b> 1-click network capture, WebSocket detect tracking, and device telemetry work normally; raw NV12 frame dumps are DEV-build only.'}
+        <div class="dev-flags" style="margin-top:6px">
+          ${physLabel('Flicker', d.phys_flicker || 'def')}
+          ${physLabel('AE/AWB', d.phys_aeawb || 'def')}
+          ${physLabel('Vignette', d.phys_vignette || 'def')}
+          ${physLabel('Focus', d.phys_focus || 'def')}
+          ${physLabel('Shutter', d.phys_shutter || 'def')}
+        </div>
+        <div class="mode-callout ${d.has_dumper ? 'dev' : 'keyed'}">
+          ${d.has_dumper
+            ? `<b>${isDev ? 'DEV' : 'KEYED 2.9.40+'} slot-1 dumper ready.</b> Live capture, physics telemetry, active source SHA-1, and NV12 dumps behind <code>.spcam_dump_s1</code> are enabled.`
+            : '<b>Older KEYED build detected.</b> Upgrade to SpecterCam 2.9.40+ to enable slot-1 NV12 dumps behind <code>.spcam_dump_s1</code>.'}
         </div>
       `;
 
@@ -328,8 +361,8 @@
       if (!d.has_dumper) armChk.checked = false;
       const armFrames = S.vp8Profile === 'legacy' ? 60 : 155;
       dumpHint.textContent = d.has_dumper
-        ? `Ready on ${model}. Captures and pulls ${armFrames} raw NV12 frames automatically.`
-        : 'Disabled on KEYED ship build. Network capture + telemetry still run normally.';
+        ? `Ready on ${model} (v${d.build_ver}). Captures and pulls ${armFrames} raw NV12 frames automatically.`
+        : 'Requires SpecterCam 2.9.40+ or DEV build for on-device NV12 dumps.';
       return;
     }
 
@@ -920,6 +953,155 @@
     }
   }
 
+  async function attachBundleFlow(targetLabel, explicitPaths = null) {
+    if (!targetLabel) {
+      toast('Select a saved run first to attach a backend bundle.', { tone: 'bad' });
+      return;
+    }
+    let filePaths = explicitPaths;
+    if (!filePaths || !filePaths.length) {
+      const picked = await api.pickFiles({
+        title: `Attach Backend Bundle (LivenessVideo, Portrait, SelfiePhoto, PDF) for ${targetLabel}`,
+      });
+      if (!picked || !picked.length) return;
+      filePaths = picked.map((f) => f.path);
+    }
+    const dismiss = toast(`Importing backend bundle for ${targetLabel}...`, { ms: 20000 });
+    const res = await api.attachBundle(targetLabel, filePaths);
+    dismiss();
+    if (!res.ok) {
+      toast(res.error || 'Could not import backend bundle.', { tone: 'bad' });
+      return;
+    }
+    const names = (res.attached || []).join(', ');
+    const dv = res.delivered_video;
+    const msg = dv && isNum(dv.luma_std) && isNum(dv.frame_diff_mean)
+      ? `Bundle attached (${names}) · luma std ${dv.luma_std.toFixed(3)}, diff ${dv.frame_diff_mean.toFixed(3)}, near-dup ${dv.near_dup_text || '—'}`
+      : `Bundle attached (${names})`;
+    logActivity(msg, 'ok');
+    toast(msg, { tone: 'ok', ms: 5000 });
+    await refreshRuns();
+    if (S.view === 'analyze' && S.currentA && S.currentA.label === targetLabel && res.analysis) {
+      renderOracle(res.analysis, S.currentB);
+    }
+    if (S.view === 'passfail') loadPassFailView();
+    if (S.drawerLabel === targetLabel) openDrawer(targetLabel);
+  }
+
+  function renderBackendBundleSection(rA) {
+    const wrap = $('oracle_bundle_wrap');
+    if (!wrap) return;
+    const isSavedRun = Boolean(rA && rA.manifest && S.runs.some((r) => r.label === rA.label));
+    const dv = rA && rA.delivered_video;
+    const bundle = rA && rA.bundle;
+
+    if (!dv && !bundle && !isSavedRun) {
+      wrap.hidden = true;
+      wrap.innerHTML = '';
+      return;
+    }
+    wrap.hidden = false;
+
+    const ref = (dv && dv.sensor_ref) || { luma_std: 1.375, frame_diff_mean: 1.658, near_dup_pct: 0.0 };
+    const refLuma = isNum(ref.luma_std) ? ref.luma_std : 1.375;
+    const refDiff = isNum(ref.frame_diff_mean) ? ref.frame_diff_mean : 1.658;
+    const refDup = isNum(ref.near_dup_pct) ? ref.near_dup_pct : 0.0;
+    const ratioTxt = (val, base) => (isNum(val) && base > 0 ? `${(val / base).toFixed(2)}× sensor` : '—');
+    const dvLuma = dv && isNum(dv.luma_std) ? dv.luma_std : null;
+    const dvDiff = dv && isNum(dv.frame_diff_mean) ? dv.frame_diff_mean : null;
+    const dvDupPct = dv && isNum(dv.near_dup_pct) ? dv.near_dup_pct : null;
+
+    const videoMetricsHtml = dv ? `
+      <div class="bundle-video-metrics">
+        <div class="bvm-card">
+          <span class="bvm-lbl">Luma Std (per-frame Y)</span>
+          <b class="bvm-val num">${dvLuma !== null ? dvLuma.toFixed(3) : '—'}</b>
+          <span class="bvm-ref num">Sensor ref: ${refLuma.toFixed(3)} (${ratioTxt(dvLuma, refLuma)})</span>
+          <span class="bvm-cmp num">Pass 1.375 · Flag 0.148</span>
+        </div>
+        <div class="bvm-card">
+          <span class="bvm-lbl">Frame-Diff Mean (MAD)</span>
+          <b class="bvm-val num">${dvDiff !== null ? dvDiff.toFixed(3) : '—'}</b>
+          <span class="bvm-ref num">Sensor ref: ${refDiff.toFixed(3)} (${ratioTxt(dvDiff, refDiff)})</span>
+          <span class="bvm-cmp num">Pass 1.833 · Flag 0.528</span>
+        </div>
+        <div class="bvm-card">
+          <span class="bvm-lbl">Near-Duplicate Fraction</span>
+          <b class="bvm-val num">${esc(dv.near_dup_text || (dvDupPct !== null ? dvDupPct.toFixed(1) + '%' : '—'))}</b>
+          <span class="bvm-ref num">Sensor ref: ${refDup.toFixed(1)}% (${dvDupPct !== null ? `Δ ${(dvDupPct - refDup >= 0 ? '+' : '')}${(dvDupPct - refDup).toFixed(1)}%` : '—'})</span>
+          <span class="bvm-cmp num">Pass 1.0% (3/292) · Flag 8.4% (13/155)</span>
+        </div>
+      </div>
+    ` : `
+      <div class="pdf-empty-drop" id="ora_bundle_drop" tabindex="0" role="button">
+        <div class="pdf-empty-left">
+          <span class="dz-ico" data-icon="upload" data-size="18"></span>
+          <div>
+            <b>Drop Backend Bundle (LivenessVideo, Portrait, SelfiePhoto, PDF)</b>
+            <span>Computes luma std, frame-diff mean, and near-duplicate fraction on the delivered video beside the sensor reference.</span>
+          </div>
+        </div>
+        <button class="btn btn-sm btn-primary" id="btn_ora_bundle_pick" type="button">
+          <span data-icon="upload" data-size="13"></span>
+          <span>Attach Bundle</span>
+        </button>
+      </div>
+    `;
+
+    const thumbHtml = (title, item) => {
+      const safeUrl = item ? safeImageDataUrl(item.data_url) : '';
+      return `
+      <div class="bthumb">
+        ${safeUrl ? `<img src="${esc(safeUrl)}" alt="${esc(title)}">` : `<div class="bthumb-empty">No ${esc(title)}</div>`}
+        <div class="bthumb-lbl">${esc(title)}${item ? ` · <span class="num">${esc(item.name)}</span>` : ''}</div>
+      </div>
+    `;
+    };
+
+    wrap.innerHTML = `
+      <div class="bundle-panel" id="ora_bundle_panel">
+        <div class="bundle-head">
+          <div>
+            <h3>Delivered Stream &amp; Backend Bundle</h3>
+            <p class="num">${dv
+              ? `${esc(dv.file)} · ${Number(dv.width) || 0}×${Number(dv.height) || 0} · ${Number(dv.fps) || 30} fps · ${Number(dv.frame_count) || 0} frames · ${esc(dv.codec)}${Number(dv.bitrate_kbps) ? ` · ${Number(dv.bitrate_kbps)} kbps` : ''}`
+              : 'Accepts LivenessVideo (.webm/.mp4), Portrait, SelfiePhoto, and Vendor PDF into this run folder.'}</p>
+          </div>
+          ${isSavedRun ? `<button class="btn btn-sm" id="btn_bundle_add_more" type="button"><span data-icon="upload" data-size="13"></span><span>Add / Replace Files</span></button>` : ''}
+        </div>
+        <div class="${(dv || (bundle && (bundle.portrait || bundle.selfie_photo))) ? 'bundle-grid' : ''}">
+          <div>${videoMetricsHtml}</div>
+          ${(dv || (bundle && (bundle.portrait || bundle.selfie_photo))) ? `
+            <div class="bundle-thumbs">
+              ${thumbHtml('Portrait', bundle && bundle.portrait)}
+              ${thumbHtml('SelfiePhoto', bundle && bundle.selfie_photo)}
+            </div>
+          ` : ''}
+        </div>
+      </div>
+    `;
+    window.StudioIcons.hydrateIcons(wrap);
+
+    if (isSavedRun) {
+      const bindDrop = (el) => {
+        if (!el) return;
+        el.ondragover = (e) => { e.preventDefault(); el.style.borderColor = 'var(--accent)'; };
+        el.ondragleave = () => { el.style.borderColor = ''; };
+        el.ondrop = (e) => {
+          e.preventDefault();
+          el.style.borderColor = '';
+          const paths = [...e.dataTransfer.files].map((f) => api.pathForFile(f)).filter(Boolean);
+          if (paths.length) attachBundleFlow(rA.label, paths);
+        };
+      };
+      bindDrop($('ora_bundle_panel'));
+      const dropBtn = $('ora_bundle_drop');
+      if (dropBtn) dropBtn.onclick = () => attachBundleFlow(rA.label);
+      const addBtn = $('btn_bundle_add_more');
+      if (addBtn) addBtn.onclick = () => attachBundleFlow(rA.label);
+    }
+  }
+
   function renderRunFolderBar(rA) {
     const bar = $('run_folder_bar');
     if (!rA || !rA.label) {
@@ -938,6 +1120,9 @@
     const tags = [];
     if (rA.har || arts.har) tags.push('<span class="art-tag">capture.har</span>');
     if (rA.bench || arts.json) tags.push('<span class="art-tag">oracle.json</span>');
+    if (rA.delivered_video || arts.video) tags.push('<span class="art-tag" style="border-color:var(--ok-line);color:var(--ok)">liveness_video</span>');
+    if (arts.portrait) tags.push('<span class="art-tag">portrait</span>');
+    if (arts.selfie) tags.push('<span class="art-tag">selfie_photo</span>');
     if (rA.pdf || arts.pdf) tags.push('<span class="art-tag" style="border-color:var(--accent-line);color:var(--accent)">vendor_report.pdf</span>');
     if (arts.bin) tags.push('<span class="art-tag">dump.bin</span>');
     $('rfb_tags').innerHTML = tags.join('') || '<span class="field-hint">Run folder ready</span>';
@@ -952,6 +1137,7 @@
       });
     }
 
+    $('btn_attach_bundle').hidden = !isSavedRun;
     $('btn_attach_pdf').hidden = !isSavedRun;
     $('btn_attach_pdf_lbl').textContent = rA.pdf ? 'Replace Vendor PDF' : 'Attach Vendor PDF';
   }
@@ -1004,6 +1190,51 @@
     const sum = pdf.summary || { passed: 0, total_checks: 11, score_text: '0 / 11' };
     const livTone = pdfStatusTone(liv.status);
     const checks = pdf.checks || [];
+    const attempts = Array.isArray(pdf.attempts) ? pdf.attempts : [];
+    const cStats = pdf.capture_stats || null;
+    const matchBadge = pdf.match_confidence && pdf.match_confidence !== 'current_default'
+      ? `<span class="session-match-pill">Matched Session (${esc(pdf.match_confidence)})</span>`
+      : '';
+    const expiredBadge = pdf.is_document_expired
+      ? `<span class="excluded-pill">Document Expired · Excluded from capture stats</span>`
+      : '';
+
+    const attemptsHtml = attempts.length > 1 ? `
+      <div class="pdf-attempts-box">
+        <div class="pdf-attempts-head">
+          <h4>All Attempts in Report (${attempts.length} total${cStats ? ` · ${cStats.eligible_attempts} capture-eligible, ${cStats.excluded_doc_expired} Document Expired excluded` : ''})</h4>
+          ${cStats && isNum(cStats.capture_pass_rate) ? `<span class="meta-chip">Capture Clear Rate: ${Math.round(cStats.capture_pass_rate * 100)}% (${cStats.liveness_clear}/${cStats.eligible_attempts})</span>` : ''}
+        </div>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Timestamp</th>
+                <th>Transaction ID</th>
+                <th>Session Match</th>
+                <th>Liveness</th>
+                <th>11 Checks</th>
+                <th>Stats</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${attempts.map((a, idx) => `
+                <tr class="${a.matches_session ? 'primary-row' : ''}">
+                  <td class="num">${idx + 1}${a.is_current ? ' (Cur)' : ''}</td>
+                  <td class="num">${esc(a.timestamp || '—')}</td>
+                  <td class="num" style="color:var(--ink-2)">${esc(a.transaction_id || '—')}</td>
+                  <td>${a.matches_session ? `<span class="session-match-pill">Matched (${esc(a.match_reason)})</span>` : (a.is_current ? '<span class="art-tag">Current</span>' : '<span style="color:var(--ink-4)">Other</span>')}</td>
+                  <td><span class="badge-st badge-${pdfStatusTone(a.liveness && a.liveness.status)}">${esc((a.liveness && a.liveness.raw_status && a.liveness.raw_status !== '—') ? a.liveness.raw_status : (a.liveness ? a.liveness.status : '—'))}</span></td>
+                  <td class="num">${esc(a.summary ? a.summary.score_text : '—')}</td>
+                  <td>${a.excluded_from_capture_stats ? '<span class="excluded-pill">Doc Expired (Excluded)</span>' : '<span class="badge-st badge-pass">Eligible</span>'}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    ` : '';
 
     wrap.innerHTML = `
       <div class="pdf-panel" id="ora_pdf_panel">
@@ -1014,7 +1245,7 @@
               <span>Liveness: ${esc(liv.status)}</span>
             </span>
             <div class="lh-copy">
-              <h3>${esc(sum.score_text)} Checks Passed</h3>
+              <h3>${esc(sum.score_text)} Checks Passed ${matchBadge} ${expiredBadge}</h3>
               <p>${esc(pdf.file || 'vendor_report.pdf')} · ${esc(liv.raw_name || 'Liveness')}${liv.detail ? ` — ${esc(liv.detail)}` : ''}</p>
             </div>
           </div>
@@ -1053,6 +1284,7 @@
             </tbody>
           </table>
         </div>
+        ${attemptsHtml}
       </div>
     `;
     window.StudioIcons.hydrateIcons(wrap);
@@ -1078,11 +1310,13 @@
     const hasBench = !!(rA && rA.bench && rA.oracle);
     const hasHar = !!(rA && rA.har);
     const hasPdf = !!(rA && rA.pdf);
+    const hasVideo = !!(rA && rA.delivered_video);
 
     renderRunFolderBar(rA);
+    renderBackendBundleSection(rA);
     renderVendorPdfSection(rA);
 
-    $('analyze_empty').hidden = hasBench || hasHar || hasPdf || !!(rA && rA.manifest);
+    $('analyze_empty').hidden = hasBench || hasHar || hasPdf || hasVideo || !!(rA && rA.manifest);
     $('oracle_bench_wrap').hidden = !hasBench;
 
     if (hasBench) {
@@ -1197,6 +1431,233 @@
     loadSelectedOracle();
   }
 
+  // ==================== PASS VS FAIL DECISION VIEW ====================
+  async function loadPassFailView() {
+    const data = await api.getPassFailSummary();
+    S.passFailData = data;
+    renderPassFailView(data);
+  }
+
+  function renderPassFailView(data) {
+    if (!data) return;
+    const st = data.stats || {};
+    const agg = data.aggregates || { pass: {}, fail: {} };
+    const anc = data.anchors || { sensor: {}, passed_vp8: {}, flagged_vp8: {} };
+    const runs = Array.isArray(data.runs) ? data.runs : [];
+    const attempts = Array.isArray(data.pdf_attempts) ? data.pdf_attempts : [];
+
+    const passRateTxt = isNum(st.pass_rate)
+      ? `${Math.round(st.pass_rate * 100)}%`
+      : '—';
+    const exclTotal = (st.excluded_doc_expired_runs || 0) + (st.excluded_doc_expired_attempts || 0);
+
+    $('pf_kpi_bar').innerHTML = `
+      <div class="pf-kpi">
+        <span class="pf-kpi-lbl">Capture-Eligible Runs</span>
+        <b class="pf-kpi-val num">${st.eligible_runs || 0}</b>
+        <span class="pf-kpi-sub">Excluding Document Expired &amp; Control</span>
+      </div>
+      <div class="pf-kpi tone-pass">
+        <span class="pf-kpi-lbl">Liveness PASS</span>
+        <b class="pf-kpi-val num">${st.pass_runs || 0}</b>
+        <span class="pf-kpi-sub">${agg.pass.count || 0} with stream metrics</span>
+      </div>
+      <div class="pf-kpi tone-fail">
+        <span class="pf-kpi-lbl">Liveness FAIL</span>
+        <b class="pf-kpi-val num">${st.fail_runs || 0}</b>
+        <span class="pf-kpi-sub">${agg.fail.count || 0} with stream metrics</span>
+      </div>
+      <div class="pf-kpi tone-warn">
+        <span class="pf-kpi-lbl">Capture Pass Rate</span>
+        <b class="pf-kpi-val num">${passRateTxt}</b>
+        <span class="pf-kpi-sub">${st.pass_runs || 0} / ${st.eligible_runs || 0} eligible</span>
+      </div>
+      <div class="pf-kpi">
+        <span class="pf-kpi-lbl">Excluded (Doc Expired)</span>
+        <b class="pf-kpi-val num">${exclTotal}</b>
+        <span class="pf-kpi-sub">${st.excluded_doc_expired_runs || 0} runs · ${st.excluded_doc_expired_attempts || 0} prior PDF attempts</span>
+      </div>
+    `;
+
+    const eligibleRuns = runs.filter((r) => !r.excluded_from_capture_stats && (r.outcome === 'PASS' || r.outcome === 'FAIL'));
+    const buildMetricCard = ({ title, unit, key, digits, sensorVal, passAnchor, failAnchor, passAgg, failAgg, maxScale }) => {
+      const vals = [sensorVal, passAnchor, failAnchor, passAgg, failAgg]
+        .concat(eligibleRuns.map((r) => r[key]))
+        .filter((v) => typeof v === 'number' && !Number.isNaN(v));
+      const hi = Math.max(maxScale || 1, ...vals) * 1.12;
+      const pct = (v) => Math.max(3, Math.min(97, (v / hi) * 100));
+
+      const dotsHtml = eligibleRuns
+        .filter((r) => typeof r[key] === 'number' && !Number.isNaN(r[key]))
+        .map((r) => `<span class="pf-track-dot ${r.outcome === 'PASS' ? 'pass' : 'fail'}" style="left:${pct(r[key]).toFixed(1)}%" title="${esc(r.label)} (${r.outcome}): ${r[key].toFixed(digits)}${unit}"></span>`)
+        .join('');
+
+      const dispPass = typeof passAgg === 'number' ? `${passAgg.toFixed(digits)}${unit}` : `${passAnchor.toFixed(digits)}${unit}*`;
+      const dispFail = typeof failAgg === 'number' ? `${failAgg.toFixed(digits)}${unit}` : `${failAnchor.toFixed(digits)}${unit}*`;
+      const dispRef = `${sensorVal.toFixed(digits)}${unit}`;
+
+      return `
+        <article class="pf-metric-card">
+          <div class="pf-mc-head">
+            <h3>${esc(title)}</h3>
+            <span class="pf-mc-unit num">${typeof passAgg === 'number' || typeof failAgg === 'number' ? 'Measured runs' : '*Benchmark anchor'}</span>
+          </div>
+          <div class="pf-mc-cols">
+            <div class="pf-mc-col c-pass"><span>PASS</span><b class="num">${dispPass}</b></div>
+            <div class="pf-mc-col c-fail"><span>FAIL</span><b class="num">${dispFail}</b></div>
+            <div class="pf-mc-col c-ref"><span>Sensor Ref</span><b class="num">${dispRef}</b></div>
+          </div>
+          <div class="pf-track-wrap" title="Gold line = Sensor Ref · Hollow rings = Observed VP8 anchors · Solid dots = Saved runs">
+            <span class="pf-track-line" style="left:${pct(sensorVal).toFixed(1)}%" title="Sensor Ref: ${dispRef}"></span>
+            <span class="pf-track-dot anchor-pass" style="left:${pct(passAnchor).toFixed(1)}%" title="Passed VP8 benchmark: ${passAnchor.toFixed(digits)}${unit}"></span>
+            <span class="pf-track-dot anchor-fail" style="left:${pct(failAnchor).toFixed(1)}%" title="Flagged VP8 benchmark: ${failAnchor.toFixed(digits)}${unit}"></span>
+            ${dotsHtml}
+          </div>
+          <div class="pf-mc-foot num">
+            <span>Pass ref: ${passAnchor.toFixed(digits)}${unit}</span>
+            <span>Flag ref: ${failAnchor.toFixed(digits)}${unit}</span>
+          </div>
+        </article>
+      `;
+    };
+
+    $('pf_three_grid').innerHTML = [
+      buildMetricCard({
+        title: 'Luma Std (per-frame Y)',
+        unit: '',
+        key: 'luma_std',
+        digits: 3,
+        sensorVal: anc.sensor.luma_std ?? 1.375,
+        passAnchor: anc.passed_vp8.luma_std ?? 1.375,
+        failAnchor: anc.flagged_vp8.luma_std ?? 0.148,
+        passAgg: agg.pass.luma_std,
+        failAgg: agg.fail.luma_std,
+        maxScale: 2.0,
+      }),
+      buildMetricCard({
+        title: 'Frame-Diff Mean (MAD)',
+        unit: '',
+        key: 'frame_diff_mean',
+        digits: 3,
+        sensorVal: anc.sensor.frame_diff_mean ?? 1.658,
+        passAnchor: anc.passed_vp8.frame_diff_mean ?? 1.833,
+        failAnchor: anc.flagged_vp8.frame_diff_mean ?? 0.528,
+        passAgg: agg.pass.frame_diff_mean,
+        failAgg: agg.fail.frame_diff_mean,
+        maxScale: 2.5,
+      }),
+      buildMetricCard({
+        title: 'Near-Duplicate Fraction',
+        unit: '%',
+        key: 'near_dup_pct',
+        digits: 1,
+        sensorVal: anc.sensor.near_dup_pct ?? 0.0,
+        passAnchor: anc.passed_vp8.near_dup_pct ?? 1.0,
+        failAnchor: anc.flagged_vp8.near_dup_pct ?? 8.4,
+        passAgg: agg.pass.near_dup_pct,
+        failAgg: agg.fail.near_dup_pct,
+        maxScale: 12.0,
+      }),
+    ].join('');
+
+    // Populate Head-to-Head PASS / FAIL run dropdowns
+    const passChoices = eligibleRuns.filter((r) => r.outcome === 'PASS').reverse();
+    const failChoices = eligibleRuns.filter((r) => r.outcome === 'FAIL').reverse();
+    const selPass = $('pf_sel_pass');
+    const selFail = $('pf_sel_fail');
+    selPass.innerHTML = passChoices.length
+      ? passChoices.map((r) => `<option value="${esc(r.label)}">${esc(r.label)} (${esc(r.pdf_checks || 'no PDF')})</option>`).join('')
+      : '<option value="">No PASS run yet</option>';
+    selFail.innerHTML = failChoices.length
+      ? failChoices.map((r) => `<option value="${esc(r.label)}">${esc(r.label)} (${esc(r.pdf_checks || 'no PDF')})</option>`).join('')
+      : '<option value="">No FAIL run yet</option>';
+    if (S.pfPassLabel && passChoices.some((r) => r.label === S.pfPassLabel)) selPass.value = S.pfPassLabel;
+    else S.pfPassLabel = selPass.value;
+    if (S.pfFailLabel && failChoices.some((r) => r.label === S.pfFailLabel)) selFail.value = S.pfFailLabel;
+    else S.pfFailLabel = selFail.value;
+
+    const passRunObj = passChoices.find((r) => r.label === selPass.value) || null;
+    const failRunObj = failChoices.find((r) => r.label === selFail.value) || null;
+
+    const checkCell = (runObj, checkId) => {
+      if (!runObj) return '<span style="color:var(--ink-4)">—</span>';
+      if (!Array.isArray(runObj.checks)) return '<span style="color:var(--ink-4)">No PDF</span>';
+      const hit = runObj.checks.find((c) => c.id === checkId);
+      if (!hit || hit.status === 'UNKNOWN') return '<span style="color:var(--ink-4)">—</span>';
+      return `<span class="badge-st badge-${pdfStatusTone(hit.status)}">${esc(hit.raw_status && hit.raw_status !== '—' ? hit.raw_status : hit.status)}</span>`;
+    };
+
+    $('pf_checks_body').innerHTML = (data.eleven_checks || []).map((c) => {
+      const rateTxt = isNum(c.pass_rate) ? `${Math.round(c.pass_rate * 100)}% (${c.pass_count}/${c.known_count})` : '—';
+      const rowCls = c.is_primary ? 'primary-row' : '';
+      return `
+        <tr class="${rowCls}">
+          <td class="num">${c.index}</td>
+          <td><b>${esc(c.canonical_name)}</b>${c.is_primary ? '<span class="primary-pill">Primary</span>' : ''}</td>
+          <td>${checkCell(passRunObj, c.id)}</td>
+          <td>${checkCell(failRunObj, c.id)}</td>
+          <td class="r num">${esc(rateTxt)}</td>
+        </tr>
+      `;
+    }).join('');
+
+    // Capture Runs Ledger
+    const visibleRuns = runs.slice().reverse().filter((r) => {
+      if (!S.pfShowExcluded && r.is_document_expired) return false;
+      return true;
+    });
+    const pfRunsBody = $('pf_runs_body');
+    if (!visibleRuns.length) {
+      pfRunsBody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:22px;color:var(--ink-3)">No runs recorded yet. Attach a LivenessVideo + Vendor PDF to populate this decision ledger.</td></tr>';
+    } else {
+      pfRunsBody.innerHTML = visibleRuns.map((r) => {
+        const outBadge = r.is_document_expired
+          ? '<span class="excluded-pill">Doc Expired (Excluded)</span>'
+          : `<span class="badge-st ${verdictBadgeClass(r.outcome === 'CONTROL' ? 'control' : r.outcome)}">${esc(r.outcome)}</span>`;
+        const srcBase = r.source_path && r.source_path !== '-' && r.source_path !== 'none'
+          ? r.source_path.split('/').pop()
+          : '—';
+        const shaShort = r.source_sha1 && r.source_sha1 !== '-' && r.source_sha1 !== 'none' && r.source_sha1 !== 'live'
+          ? r.source_sha1.slice(0, 8)
+          : (r.source_sha1 || '');
+        const srcTxt = `${r.source_mode && r.source_mode !== '-' ? r.source_mode + ' · ' : ''}${srcBase}${shaShort ? ' (' + shaShort + ')' : ''}`;
+        return `
+          <tr>
+            <td class="num"><button class="pf-run-link" type="button" data-open-run="${esc(r.label)}">${esc(r.label)}</button><div style="font-size:10.5px;color:var(--ink-3)">v${esc(r.build_ver)} · ${esc(r.timestamp)}</div></td>
+            <td>${outBadge}</td>
+            <td class="num" title="${esc(r.source_path || '')}">${esc(srcTxt)}</td>
+            <td class="num" style="color:var(--ink-2)">${esc(r.physics)}</td>
+            <td class="r num">${isNum(r.luma_std) ? r.luma_std.toFixed(3) : '—'}</td>
+            <td class="r num">${isNum(r.frame_diff_mean) ? r.frame_diff_mean.toFixed(3) : '—'}</td>
+            <td class="r num">${esc(r.near_dup_text && r.near_dup_text !== '-' ? r.near_dup_text : (isNum(r.near_dup_pct) ? r.near_dup_pct.toFixed(1) + '%' : '—'))}</td>
+            <td><span class="badge-st badge-${pdfStatusTone(r.liveness_status)}">${esc(r.liveness_status)}</span> <span class="num" style="color:var(--ink-3);font-size:11px">${esc(r.pdf_checks)}</span></td>
+          </tr>
+        `;
+      }).join('');
+      pfRunsBody.querySelectorAll('[data-open-run]').forEach((btn) => {
+        btn.onclick = () => openRunInAnalyze(btn.dataset.openRun);
+      });
+    }
+
+    // Multi-attempt PDF history rollup
+    const attPanel = $('pf_attempts_panel');
+    const visAttempts = attempts.filter((a) => S.pfShowExcluded || !a.excluded_from_capture_stats);
+    attPanel.hidden = visAttempts.length === 0;
+    if (visAttempts.length > 0) {
+      $('pf_attempts_body').innerHTML = visAttempts.map((a) => `
+        <tr class="${a.matches_session ? 'primary-row' : ''}">
+          <td class="num">${esc(a.run_label)}</td>
+          <td class="num">${esc(a.timestamp || '—')}</td>
+          <td class="num" style="color:var(--ink-2)">${esc(a.transaction_id || '—')}</td>
+          <td>${a.matches_session ? `<span class="session-match-pill">Matched (${esc(a.match_reason)})</span>` : (a.is_current ? '<span class="art-tag">Current</span>' : '<span style="color:var(--ink-4)">Other</span>')}</td>
+          <td><span class="badge-st badge-${pdfStatusTone(a.liveness_status)}">${esc(a.liveness_raw && a.liveness_raw !== '—' ? a.liveness_raw : a.liveness_status)}</span></td>
+          <td class="num">${esc(a.score_text)}</td>
+          <td>${a.excluded_from_capture_stats ? '<span class="excluded-pill">Doc Expired (Excluded)</span>' : '<span class="badge-st badge-pass">Included</span>'}</td>
+        </tr>
+      `).join('');
+    }
+  }
+
   // ==================== RUN HISTORY & DRAWER ====================
   function verdictBadgeClass(v) {
     if (v === 'PASS') return 'badge-pass';
@@ -1235,6 +1696,7 @@
       const arts = [];
       if (r.artifacts && r.artifacts.bin) arts.push('BIN');
       if (r.artifacts && r.artifacts.har) arts.push('HAR');
+      if (r.artifacts && r.artifacts.video) arts.push('VID');
       if (r.artifacts && r.artifacts.pdf) arts.push('PDF');
       const artHtml = arts.length ? `<span class="art-dots">${arts.map((a) => `<span class="art-tag">${a}</span>`).join('')}</span>` : '';
       const liv = r.liveness_status && r.liveness_status !== '-' ? r.liveness_status : '';
@@ -1367,8 +1829,11 @@
         <div class="kv-box"><span>Post-VP8 8×8 Peak</span><b>${esc(row.post_8x8_db)}</b></div>
         <div class="kv-box"><span>Cadence 6Hz / mod-5</span><b>${esc(row.cadence_6hz_db || '—')} / ${esc(row.mod5_ratio || '—')}</b></div>
         <div class="kv-box"><span>HF Texture (Lap / HP)</span><b>${esc(row.pre_hf_lap)} / ${esc(row.pre_hf_hp)}</b></div>
-        <div class="kv-box"><span>VP8 Profile</span><b>${esc(row.vp8_profile || 'legacy')}</b></div>
-        <div class="kv-box" style="grid-column:1/-1"><span>Active Clip</span><b>${esc(row.clip_name)} (${esc(row.clip_sha8)})</b></div>
+        <div class="kv-box"><span>Delivered Luma Std</span><b>${esc(row.vid_luma_std || '—')}</b></div>
+        <div class="kv-box"><span>Delivered Frame-Diff</span><b>${esc(row.vid_frame_diff || '—')}</b></div>
+        <div class="kv-box"><span>Delivered Near-Dup</span><b>${esc(row.vid_near_dup_text || row.vid_near_dup_pct || '—')}</b></div>
+        <div class="kv-box"><span>VP8 Profile</span><b>${esc(row.vp8_profile || 'ingest')}</b></div>
+        <div class="kv-box" style="grid-column:1/-1"><span>Active Source</span><b>${esc(row.source_mode && row.source_mode !== '-' ? `${row.source_mode} · ` : '')}${esc(row.source_path && row.source_path !== '-' && row.source_path !== 'none' ? row.source_path.split('/').pop() : (row.clip_name || '—'))} (${esc(row.source_sha1 && row.source_sha1 !== '-' && row.source_sha1 !== 'none' ? row.source_sha1.slice(0, 12) : (row.clip_sha8 || '—'))})</b></div>
         <div class="kv-box" style="grid-column:1/-1"><span>Pipeline Flags</span><div class="dev-flags" style="margin-top:6px">${
           [
             ['PoolGuard', row.poolguard],
@@ -1376,7 +1841,19 @@
             ['LowLat', row.lowlat],
             ['Grain', row.grain],
             ['Mirror', row.mirror],
-          ].map(([k, v]) => `<span class="flag-chip${v === '1' ? ' on' : ''}">${k}: ${v === '1' ? 'ON' : (v === '0' ? 'OFF' : esc(v))}</span>`).join('')
+          ].map(([k, v]) => `<span class="flag-chip${v === '1' ? ' on' : ''}">${k}: ${v === '1' ? 'ON' : (v === '0' ? 'OFF' : esc(v || '—'))}</span>`).join('')
+        }</div></div>
+        <div class="kv-box" style="grid-column:1/-1"><span>Camera Physics (0–3)</span><div class="dev-flags" style="margin-top:6px">${
+          [
+            ['Flicker', row.phys_flicker],
+            ['AE/AWB', row.phys_aeawb],
+            ['Vignette', row.phys_vignette],
+            ['Focus', row.phys_focus],
+            ['Shutter', row.phys_shutter],
+          ].map(([k, v]) => {
+            const on = v && v !== '0' && v !== '-' && v !== 'def';
+            return `<span class="flag-chip${on ? ' on' : ''}">${k}: ${on ? `L${esc(v)}` : 'OFF'}</span>`;
+          }).join('')
         }</div></div>
       </div>
 
@@ -1699,8 +2176,8 @@
     const dz = $('oracle_dropzone');
     const browseAnalyze = async () => {
       const f = await api.pickFile({
-        title: 'Open NV12 Dump (.bin), HAR Archive (.har), or Vendor PDF (.pdf)',
-        filters: [{ name: 'Capture & Report Artifacts', extensions: ['bin', 'har', 'pdf', 'json'] }],
+        title: 'Open NV12 Dump (.bin), LivenessVideo (.webm/.mp4), HAR (.har), or Vendor PDF (.pdf)',
+        filters: [{ name: 'Capture & Report Artifacts', extensions: ['bin', 'webm', 'mp4', 'mov', 'mkv', 'har', 'pdf', 'json'] }],
       });
       if (f) await quickInspectFile(f.path);
     };
@@ -1712,17 +2189,38 @@
     dz.ondrop = async (e) => {
       e.preventDefault();
       dz.classList.remove('drag');
-      const file = e.dataTransfer.files[0];
-      if (!file) return;
-      const fp = api.pathForFile(file);
-      if (fp) await quickInspectFile(fp);
+      const paths = [...e.dataTransfer.files].map((f) => api.pathForFile(f)).filter(Boolean);
+      if (!paths.length) return;
+      if (paths.length > 1 && S.currentA && S.currentA.label && S.runs.some((r) => r.label === S.currentA.label)) {
+        await attachBundleFlow(S.currentA.label, paths);
+      } else {
+        await quickInspectFile(paths[0]);
+      }
     };
 
     $('btn_open_run_folder').onclick = () => {
       api.openRunFolder(S.currentA && S.currentA.label);
     };
+    $('btn_attach_bundle').onclick = () => {
+      attachBundleFlow(S.currentA && S.currentA.label);
+    };
     $('btn_attach_pdf').onclick = () => {
       attachVendorPdfFlow(S.currentA && S.currentA.label);
+    };
+
+    // Pass vs Fail view controls
+    $('btn_pf_refresh').onclick = () => loadPassFailView();
+    $('pf_show_excluded').onchange = (e) => {
+      S.pfShowExcluded = !!e.target.checked;
+      renderPassFailView(S.passFailData);
+    };
+    $('pf_sel_pass').onchange = (e) => {
+      S.pfPassLabel = e.target.value;
+      renderPassFailView(S.passFailData);
+    };
+    $('pf_sel_fail').onchange = (e) => {
+      S.pfFailLabel = e.target.value;
+      renderPassFailView(S.passFailData);
     };
     document.querySelectorAll('#ora_profile_switch [data-ora-prof]').forEach((b) => {
       b.onclick = async () => {

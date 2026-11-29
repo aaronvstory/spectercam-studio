@@ -679,35 +679,124 @@ function parseLineStatus(line) {
   return null;
 }
 
-function parseVendorReportText(rawText, { file = 'vendor_report.pdf', sourcePath = null, pageCount = 1 } = {}) {
-  const rawLines = String(rawText || '')
-    .split(/\r?\n/)
-    .map((l) => l.replace(/\s+/g, ' ').trim())
-    .filter(Boolean);
+const OTHER_ATTEMPTS_HEADING_RE = /^(?:other\s+attempts|previous\s+attempts|earlier\s+attempts|prior\s+attempts|attempt\s+history|past\s+attempts)\b/i;
+const TX_ID_LABELED_RE = /\b(?:transaction|session|verification|attempt|reference|envelope)\s*(?:id|#)\s*[:#-]?\s*([A-Za-z0-9][A-Za-z0-9._-]{6,120})/i;
+const ID_TOKEN_RE = /\b(?:[0-9a-f]{8}--[0-9a-z-]{8,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
+const DOC_EXPIRED_RE = /\b(?:document\s+expired|expired\s+document|id\s+expired|document\s+has\s+expired)\b/i;
+const ATTEMPT_HEADER_RE = /^(?:attempt\s*#?\s*\d+|verification\s*#?\s*\d+)\b/i;
 
-  // Build candidate check rows (supporting both same-line and two-line table rows)
+const TIMESTAMP_PATTERNS = [
+  /\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}|\s*(?:UTC|GMT))?)\b/i,
+  /\b(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{4}(?:[,\s]+(?:at\s+)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?(?:\s*(?:UTC|GMT|[A-Z]{2,4}))?)\b/i,
+  /\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}(?:[,\s]+(?:at\s+)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?(?:\s*(?:UTC|GMT|[A-Z]{2,4}))?)\b/i,
+  /\b(\d{1,2}[/-]\d{1,2}[/-]\d{4}(?:[,\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?)\b/,
+];
+
+function extractTimestampFromLine(line) {
+  for (const re of TIMESTAMP_PATTERNS) {
+    const m = re.exec(line);
+    if (m) {
+      const raw = m[1].trim();
+      let norm = raw.replace(/\s+at\s+/i, ' ');
+      // Normalize "YYYY-MM-DD HH:MM(:SS) UTC/GMT" into unambiguous ISO-8601 Z so Date.parse ignores local TZ
+      const isoUtc = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?)\s*(?:UTC|GMT)$/i.exec(norm);
+      if (isoUtc) norm = `${isoUtc[1]}T${isoUtc[2]}Z`;
+      const parsed = Date.parse(norm);
+      return { raw, ms: Number.isNaN(parsed) ? null : parsed };
+    }
+  }
+  return null;
+}
+
+function extractTransactionIdFromLine(line) {
+  const m = TX_ID_LABELED_RE.exec(line);
+  if (m) return m[1].trim();
+  const tok = ID_TOKEN_RE.exec(line);
+  if (tok) return tok[0].trim();
+  return null;
+}
+
+function parseAttemptLines(lines, { attemptIndex = 0, isCurrent = false } = {}) {
+  let timestamp = null;
+  let timestampMs = null;
+  let transactionId = null;
+  let explicitOverall = null;
+  let mentionsDocExpired = false;
+
   const foundRows = [];
-  for (let i = 0; i < rawLines.length; i++) {
-    const line = rawLines[i];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    if (!transactionId) {
+      const tx = extractTransactionIdFromLine(line);
+      if (tx) transactionId = tx;
+    }
+    if (!timestamp) {
+      const ts = extractTimestampFromLine(line);
+      if (ts) {
+        timestamp = ts.raw;
+        timestampMs = ts.ms;
+      }
+    }
+
+    // Skip pure metadata lines so Transaction ID / Timestamp lines don't pollute check rows
+    if (/^(?:transaction|session|verification|attempt|reference|envelope)\s*(?:id|#)\s*[:#-]/i.test(line)) {
+      continue;
+    }
+    if (/^(?:date|time|timestamp|created|submitted|completed|attempted)\s*[:#-]/i.test(line) && extractTimestampFromLine(line)) {
+      continue;
+    }
+
     const parsed = parseLineStatus(line);
+
+    // Explicit "Document Expired" line maps straight to the Expiry check unless the line carries an explicit PASS/WARN/NA status
+    if (DOC_EXPIRED_RE.test(line) && !/\bliveness\b/i.test(line) && line.length <= 120) {
+      if (parsed && !parsed.standalone && parsed.status && parsed.status !== 'FAIL') {
+        foundRows.push({
+          ...parsed,
+          label: 'Document Expired',
+        });
+        continue;
+      }
+      mentionsDocExpired = true;
+      foundRows.push({
+        standalone: false,
+        status: 'FAIL',
+        rawStatus: 'Expired',
+        label: 'Document Expired',
+        detail: line,
+      });
+      continue;
+    }
+
     if (parsed && !parsed.standalone && parsed.label) {
-      // Ignore generic header lines like "Overall Result: FAIL" unless no specific checks match
-      if (/^(?:overall\s*(?:verdict|result|status)|summary|report\s*status|final\s*decision)$/i.test(parsed.label)) {
+      if (/^(?:overall\s*(?:verdict|result|status)|summary|report\s*status|final\s*decision|result|outcome|status|attempt\s*#?\d*)$/i.test(parsed.label)) {
+        if (!explicitOverall) explicitOverall = { status: parsed.status, raw: parsed.rawStatus };
         continue;
       }
       foundRows.push(parsed);
       continue;
     }
+    if (parsed && parsed.standalone) {
+      if (!explicitOverall) explicitOverall = { status: parsed.status, raw: parsed.rawStatus };
+      continue;
+    }
 
     // Two-line pattern: line i is a check label (no status), line i+1 is a standalone status token
-    if (!parsed && i + 1 < rawLines.length) {
-      const nextParsed = parseLineStatus(rawLines[i + 1]);
+    if (!parsed && i + 1 < lines.length) {
+      const nextParsed = parseLineStatus(lines[i + 1]);
       if (nextParsed && nextParsed.standalone) {
         const cleanLabel = line.replace(/^\d+[.)]\s*/, '').replace(/[:|\-–—\s]+$/, '').trim();
-        if (cleanLabel.length >= 3 && !/^(?:overall\s*(?:verdict|result|status)|summary|status|check|result)$/i.test(cleanLabel)) {
+        if (
+          cleanLabel.length >= 3 &&
+          !/^(?:overall\s*(?:verdict|result|status)|summary|status|check|result|attempt\s*#?\d*)$/i.test(cleanLabel) &&
+          !ATTEMPT_HEADER_RE.test(cleanLabel) &&
+          !extractTimestampFromLine(cleanLabel) &&
+          !extractTransactionIdFromLine(cleanLabel)
+        ) {
           let detail = '';
-          if (i + 2 < rawLines.length && !parseLineStatus(rawLines[i + 2]) && !matchCanonicalCheck(rawLines[i + 2])) {
-            const candidateDetail = rawLines[i + 2];
+          if (i + 2 < lines.length && !parseLineStatus(lines[i + 2]) && !matchCanonicalCheck(lines[i + 2]) && !extractTransactionIdFromLine(lines[i + 2])) {
+            const candidateDetail = lines[i + 2];
             if (candidateDetail.length <= 120) detail = candidateDetail;
           }
           foundRows.push({
@@ -717,22 +806,32 @@ function parseVendorReportText(rawText, { file = 'vendor_report.pdf', sourcePath
             label: cleanLabel,
             detail,
           });
-          i++; // consume status line
+          i++;
         }
       }
     }
   }
 
-  // Assign parsed rows to the 11 canonical checks (preserving raw check names & statuses)
+  // Handle compact "Other attempts" lines such as "2026-11-29 19:40  Document Expired" or "Attempt 2: Clear"
+  if (foundRows.length === 0 && mentionsDocExpired) {
+    foundRows.push({
+      standalone: false,
+      status: 'FAIL',
+      rawStatus: 'Expired',
+      label: 'Document Expired',
+      detail: 'Document Expired',
+    });
+  }
+
   const assigned = new Map();
   const extraChecks = [];
+  const dupBucketChecks = [];
   for (const row of foundRows) {
     const spec = matchCanonicalCheck(row.label);
     if (spec && !assigned.has(spec.id)) {
       assigned.set(spec.id, row);
     } else if (spec && assigned.has(spec.id)) {
-      // If a secondary check matched the same bucket (e.g., two quality sub-checks), preserve it in extraChecks
-      extraChecks.push({
+      dupBucketChecks.push({
         raw_name: row.label,
         status: row.status,
         raw_status: row.rawStatus,
@@ -748,9 +847,8 @@ function parseVendorReportText(rawText, { file = 'vendor_report.pdf', sourcePath
     }
   }
 
-  // Fill any remaining unmatched canonical slots from extraChecks ONLY if we have exact 11-check PDF with custom names
-  const remainingSlots = CANONICAL_CHECKS.filter((c) => !assigned.has(c.id));
-  const leftoverExtras = [];
+  const remainingSlots = CANONICAL_CHECKS.filter((c) => !c.is_primary && !assigned.has(c.id));
+  const leftoverExtras = [...dupBucketChecks];
   for (const ex of extraChecks) {
     if (remainingSlots.length > 0 && foundRows.length <= CANONICAL_CHECKS.length) {
       const slot = remainingSlots.shift();
@@ -780,6 +878,7 @@ function parseVendorReportText(rawText, { file = 'vendor_report.pdf', sourcePath
   });
 
   const livenessCheck = checks[0];
+  const expiryCheck = checks.find((c) => c.id === 'expiry');
   const matched = checks.filter((c) => c.status !== 'UNKNOWN').length;
   const passed = checks.filter((c) => c.status === 'PASS').length;
   const failed = checks.filter((c) => c.status === 'FAIL').length;
@@ -787,17 +886,46 @@ function parseVendorReportText(rawText, { file = 'vendor_report.pdf', sourcePath
   const na = checks.filter((c) => c.status === 'NA').length;
   const unknown = checks.filter((c) => c.status === 'UNKNOWN').length;
 
+  // Compact summary line with no individual check rows -> propagate Clear (PASS) or Suspected/Failed (FAIL)
+  if (matched === 0 && explicitOverall && !mentionsDocExpired) {
+    if (explicitOverall.status === 'PASS') {
+      livenessCheck.status = 'PASS';
+      livenessCheck.raw_status = explicitOverall.raw;
+    } else if (explicitOverall.status === 'FAIL') {
+      livenessCheck.status = 'FAIL';
+      livenessCheck.raw_status = explicitOverall.raw;
+    }
+  }
+
   let overallVerdict = 'UNKNOWN';
   if (livenessCheck.status === 'FAIL' || failed > 0) overallVerdict = 'FAIL';
   else if (warned > 0) overallVerdict = 'WARN';
   else if (passed > 0 && failed === 0) overallVerdict = 'PASS';
+  else if (explicitOverall) overallVerdict = explicitOverall.status;
+
+  // Exclude Document Expired failures from capture statistics (not a capture/liveness failure).
+  const nonExpiryFailed = checks.filter((c) => c.id !== 'expiry' && c.status === 'FAIL').length;
+  const expiryPassed = Boolean(expiryCheck && expiryCheck.status === 'PASS');
+  const isDocExpired = Boolean(
+    livenessCheck.status !== 'FAIL' &&
+    nonExpiryFailed === 0 &&
+    !expiryPassed &&
+    overallVerdict !== 'PASS' &&
+    ((expiryCheck && expiryCheck.status === 'FAIL') || mentionsDocExpired)
+  );
 
   return {
-    file,
-    source_path: sourcePath,
-    parsed_at: new Date().toISOString(),
-    page_count: pageCount,
-    raw_text_length: String(rawText || '').length,
+    attempt_index: attemptIndex,
+    is_current: isCurrent,
+    timestamp,
+    timestamp_ms: timestampMs,
+    transaction_id: transactionId,
+    overall_verdict: overallVerdict,
+    is_document_expired: isDocExpired,
+    excluded_from_capture_stats: isDocExpired,
+    exclusion_reason: isDocExpired ? 'document_expired' : null,
+    matches_session: false,
+    match_reason: null,
     liveness: {
       status: livenessCheck.status,
       raw_name: livenessCheck.raw_name,
@@ -806,19 +934,207 @@ function parseVendorReportText(rawText, { file = 'vendor_report.pdf', sourcePath
     },
     summary: {
       total_checks: CANONICAL_CHECKS.length,
-      matched_checks: matched,
-      passed,
-      failed,
-      warned,
-      na,
-      unknown,
-      score_text: `${passed} / ${CANONICAL_CHECKS.length}`,
+      matched_checks: checks.filter((c) => c.status !== 'UNKNOWN').length,
+      passed: checks.filter((c) => c.status === 'PASS').length,
+      failed: checks.filter((c) => c.status === 'FAIL').length,
+      warned: checks.filter((c) => c.status === 'WARN').length,
+      na: checks.filter((c) => c.status === 'NA').length,
+      unknown: checks.filter((c) => c.status === 'UNKNOWN').length,
+      score_text: `${checks.filter((c) => c.status === 'PASS').length} / ${CANONICAL_CHECKS.length}`,
       overall_verdict: overallVerdict,
     },
     checks,
     extra_checks: leftoverExtras,
+  };
+}
+
+function splitOtherAttemptBlocks(lines) {
+  if (!lines.length) return [];
+  const blocks = [];
+  let cur = [];
+  let curHasTx = false;
+  let curHasTs = false;
+  let curHasCheck = false;
+
+  const flush = () => {
+    if (cur.length) blocks.push(cur);
+    cur = [];
+    curHasTx = false;
+    curHasTs = false;
+    curHasCheck = false;
+  };
+
+  for (const line of lines) {
+    const isHdr = ATTEMPT_HEADER_RE.test(line);
+    const hasTx = Boolean(extractTransactionIdFromLine(line));
+    const hasTs = Boolean(extractTimestampFromLine(line));
+    const parsed = parseLineStatus(line);
+    const isCheck = Boolean((parsed && !parsed.standalone && parsed.label) || DOC_EXPIRED_RE.test(line));
+
+    // Start a new attempt block on an explicit Attempt header, or a new TX/timestamp after content was collected
+    if (cur.length > 0 && (
+      isHdr ||
+      (hasTx && (curHasTx || curHasCheck)) ||
+      (hasTs && (curHasTs || curHasCheck)) ||
+      (isCheck && curHasCheck && DOC_EXPIRED_RE.test(line) && !curHasTx && !curHasTs)
+    )) {
+      flush();
+    }
+    cur.push(line);
+    if (hasTx) curHasTx = true;
+    if (hasTs) curHasTs = true;
+    if (isCheck) curHasCheck = true;
+  }
+  flush();
+  return blocks;
+}
+
+function computeCaptureStats(attempts) {
+  const list = Array.isArray(attempts) ? attempts : [];
+  const excludedDocExpired = list.filter((a) => a.excluded_from_capture_stats).length;
+  const eligible = list.filter((a) => !a.excluded_from_capture_stats);
+  const livenessClear = eligible.filter((a) => a.liveness && a.liveness.status === 'PASS').length;
+  const livenessSuspected = eligible.filter((a) => a.liveness && a.liveness.status === 'FAIL').length;
+  const livenessOther = eligible.length - livenessClear - livenessSuspected;
+  return {
+    total_attempts: list.length,
+    excluded_doc_expired: excludedDocExpired,
+    eligible_attempts: eligible.length,
+    liveness_clear: livenessClear,
+    liveness_suspected: livenessSuspected,
+    liveness_other: livenessOther,
+    capture_pass_rate: eligible.length > 0 ? Number((livenessClear / eligible.length).toFixed(4)) : null,
+  };
+}
+
+function linkAttemptsToHar(pdfData, harData) {
+  if (!pdfData || !Array.isArray(pdfData.attempts) || !pdfData.attempts.length) return pdfData;
+  const attempts = pdfData.attempts;
+  for (const a of attempts) {
+    a.matches_session = false;
+    a.match_reason = null;
+  }
+
+  const harIds = new Set(
+    ((harData && Array.isArray(harData.session_ids)) ? harData.session_ids : [])
+      .map((s) => String(s).trim().toLowerCase())
+      .filter((s) => s.length >= 6)
+  );
+  const harStartMs = harData && harData.started_at ? Date.parse(harData.started_at) : NaN;
+  const harEndMs = harData && harData.ended_at ? Date.parse(harData.ended_at) : harStartMs;
+  const harMidMs = (!Number.isNaN(harStartMs) && !Number.isNaN(harEndMs)) ? 0.5 * (harStartMs + harEndMs) : harStartMs;
+
+  let matchedIdx = -1;
+  let confidence = 'current_default';
+
+  // 1. Exact (or >=12 char substring) match on transaction / session ID
+  if (harIds.size > 0) {
+    for (let i = 0; i < attempts.length; i++) {
+      const tx = attempts[i].transaction_id ? String(attempts[i].transaction_id).trim().toLowerCase() : '';
+      if (!tx) continue;
+      for (const hid of harIds) {
+        const longEnough = tx.length >= 12 && hid.length >= 12;
+        if (hid === tx || (longEnough && (hid.includes(tx) || tx.includes(hid)))) {
+          matchedIdx = i;
+          confidence = 'transaction_id';
+          attempts[i].matches_session = true;
+          attempts[i].match_reason = 'transaction_id';
+          break;
+        }
+      }
+      if (matchedIdx >= 0) break;
+    }
+  }
+
+  // 2. Fallback: closest timestamp within +/- 15 minutes of the HAR capture window
+  if (matchedIdx < 0 && !Number.isNaN(harMidMs)) {
+    let bestDiff = 15 * 60 * 1000;
+    for (let i = 0; i < attempts.length; i++) {
+      const ms = attempts[i].timestamp_ms;
+      if (typeof ms === 'number' && !Number.isNaN(ms)) {
+        const diff = Math.abs(ms - harMidMs);
+        if (diff <= bestDiff) {
+          bestDiff = diff;
+          matchedIdx = i;
+        }
+      }
+    }
+    if (matchedIdx >= 0) {
+      confidence = 'timestamp';
+      attempts[matchedIdx].matches_session = true;
+      attempts[matchedIdx].match_reason = 'timestamp';
+    }
+  }
+
+  if (matchedIdx < 0) {
+    matchedIdx = 0;
+    confidence = 'current_default';
+    attempts[0].match_reason = 'current_default';
+  }
+
+  const chosen = attempts[matchedIdx];
+  pdfData.matched_attempt_index = matchedIdx;
+  pdfData.match_confidence = confidence;
+  pdfData.liveness = { ...chosen.liveness };
+  pdfData.summary = { ...chosen.summary };
+  pdfData.checks = chosen.checks;
+  pdfData.extra_checks = chosen.extra_checks;
+  pdfData.is_document_expired = chosen.is_document_expired;
+  pdfData.excluded_from_capture_stats = chosen.excluded_from_capture_stats;
+  pdfData.capture_stats = computeCaptureStats(attempts);
+  return pdfData;
+}
+
+function parseVendorReportText(rawText, { file = 'vendor_report.pdf', sourcePath = null, pageCount = 1, harData = null } = {}) {
+  const rawLines = String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  let otherIdx = -1;
+  for (let i = 0; i < rawLines.length; i++) {
+    if (OTHER_ATTEMPTS_HEADING_RE.test(rawLines[i])) {
+      otherIdx = i;
+      break;
+    }
+  }
+
+  const currentLines = otherIdx >= 0 ? rawLines.slice(0, otherIdx) : rawLines;
+  const otherLines = otherIdx >= 0 ? rawLines.slice(otherIdx + 1) : [];
+
+  const attempts = [];
+  attempts.push(parseAttemptLines(currentLines, { attemptIndex: 0, isCurrent: true }));
+
+  const otherBlocks = splitOtherAttemptBlocks(otherLines);
+  for (let i = 0; i < otherBlocks.length; i++) {
+    const parsed = parseAttemptLines(otherBlocks[i], { attemptIndex: attempts.length, isCurrent: false });
+    // Keep any block that carries a transaction id, timestamp, doc-expired flag, or at least one check/verdict
+    if (parsed.transaction_id || parsed.timestamp || parsed.is_document_expired || parsed.summary.matched_checks > 0 || parsed.overall_verdict !== 'UNKNOWN') {
+      attempts.push(parsed);
+    }
+  }
+
+  const primary = attempts[0];
+  const result = {
+    file,
+    parsed_at: new Date().toISOString(),
+    page_count: pageCount,
+    raw_text_length: String(rawText || '').length,
+    matched_attempt_index: 0,
+    match_confidence: 'current_default',
+    is_document_expired: primary.is_document_expired,
+    excluded_from_capture_stats: primary.excluded_from_capture_stats,
+    liveness: { ...primary.liveness },
+    summary: { ...primary.summary },
+    checks: primary.checks,
+    extra_checks: primary.extra_checks,
+    attempts,
+    capture_stats: computeCaptureStats(attempts),
     text_preview: String(rawText || '').slice(0, 1200),
   };
+
+  if (harData) linkAttemptsToHar(result, harData);
+  return result;
 }
 
 function parseVendorPdfBuffer(pdfBuf, opts = {}) {
@@ -827,14 +1143,16 @@ function parseVendorPdfBuffer(pdfBuf, opts = {}) {
     file: opts.file || 'vendor_report.pdf',
     sourcePath: opts.sourcePath || null,
     pageCount: extracted.pageCount,
+    harData: opts.harData || null,
   });
 }
 
-function parseVendorPdf(pdfPath) {
+function parseVendorPdf(pdfPath, opts = {}) {
   const buf = fs.readFileSync(pdfPath);
   return parseVendorPdfBuffer(buf, {
     file: path.basename(pdfPath),
     sourcePath: pdfPath,
+    harData: opts.harData || null,
   });
 }
 
@@ -844,5 +1162,7 @@ module.exports = {
   parseVendorReportText,
   parseVendorPdfBuffer,
   parseVendorPdf,
+  linkAttemptsToHar,
+  computeCaptureStats,
   normalizeStatusToken,
 };

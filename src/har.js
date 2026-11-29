@@ -209,22 +209,69 @@ function buildDetectSegments(detectTimeline) {
   return segments;
 }
 
+const SESSION_ID_KEYS = new Set([
+  'transactionid', 'transaction_id', 'sessionid', 'session_id',
+  'verificationid', 'verification_id', 'attemptid', 'attempt_id',
+  'envelopeid', 'envelope_id', 'referenceid', 'reference_id',
+]);
+const ID_TOKEN_RE = /\b(?:[0-9a-f]{8}--[0-9a-z-]{8,64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
+
+function extractSessionIdsFromObj(obj, foundSet, depth = 0) {
+  if (!obj || depth > 6 || foundSet.size >= 32) return;
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < Math.min(obj.length, 20); i++) extractSessionIdsFromObj(obj[i], foundSet, depth + 1);
+    return;
+  }
+  if (typeof obj === 'object') {
+    for (const [k, v] of Object.entries(obj)) {
+      const kl = String(k).toLowerCase();
+      if (SESSION_ID_KEYS.has(kl) && typeof v === 'string' && v.trim().length >= 8 && v.trim().length <= 128) {
+        foundSet.add(v.trim());
+      } else if (v && typeof v === 'object') {
+        extractSessionIdsFromObj(v, foundSet, depth + 1);
+      }
+    }
+  }
+}
+
+function extractMediasoupCodecs(text, codecsOut, bitratesOut) {
+  if (typeof text !== 'string' || !text.includes('rtpParameters')) return;
+  const codecRe = /"mimeType"\s*:\s*"(video\/[A-Za-z0-9_-]+)"/gi;
+  let m;
+  while ((m = codecRe.exec(text)) !== null) {
+    const c = m[1];
+    if (!codecsOut.includes(c)) codecsOut.push(c);
+  }
+  const brRe = /"x-google-(?:start|max)-bitrate"\s*:\s*(\d+)/gi;
+  while ((m = brRe.exec(text)) !== null) {
+    const b = `${m[1]} kbps (mediasoup)`;
+    if (!bitratesOut.includes(b)) bitratesOut.push(b);
+  }
+}
+
 function analyzeHarFile(harPath) {
   const raw = fs.readFileSync(harPath, 'utf8');
   const har = JSON.parse(raw);
   const entries = (har && har.log && Array.isArray(har.log.entries)) ? har.log.entries : [];
 
   let t0Ms = null;
+  let tMaxMs = null;
   for (const e of entries) {
     const ms = Date.parse(e.startedDateTime || '');
-    if (!Number.isNaN(ms) && (t0Ms === null || ms < t0Ms)) t0Ms = ms;
+    if (!Number.isNaN(ms)) {
+      if (t0Ms === null || ms < t0Ms) t0Ms = ms;
+      if (tMaxMs === null || ms > tMaxMs) tMaxMs = ms;
+    }
   }
 
   const requests = [];
   const wsTimeline = [];
   const detectTimeline = [];
   const sdpLines = [];
+  const mediasoupCodecs = [];
+  const mediasoupBitrates = [];
   const constraints = {};
+  const sessionIds = new Set();
   let totalWsFrames = 0;
 
   entries.forEach((e, idx) => {
@@ -237,6 +284,10 @@ function analyzeHarFile(harPath) {
       reqPath = u.pathname || '/';
     } catch (_) {
       reqPath = req.url || '/';
+    }
+    if (typeof req.url === 'string') {
+      const urlIds = req.url.match(ID_TOKEN_RE);
+      if (urlIds) for (const id of urlIds) if (sessionIds.size < 32) sessionIds.add(id);
     }
     const ms = Date.parse(e.startedDateTime || '');
     const relS = (!Number.isNaN(ms) && t0Ms !== null) ? Number(((ms - t0Ms) / 1000).toFixed(3)) : 0;
@@ -267,10 +318,13 @@ function analyzeHarFile(harPath) {
           if (clean && !sdpLines.includes(clean) && sdpLines.length < 30) sdpLines.push(clean);
         }
       }
+      extractMediasoupCodecs(b, mediasoupCodecs, mediasoupBitrates);
       const trimmed = b.trimStart();
       if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         try {
-          extractConstraints(JSON.parse(trimmed), constraints);
+          const parsedBody = JSON.parse(trimmed);
+          extractConstraints(parsedBody, constraints);
+          extractSessionIdsFromObj(parsedBody, sessionIds);
         } catch (_) {}
       }
     }
@@ -282,8 +336,10 @@ function analyzeHarFile(harPath) {
       if (typeof wm.time === 'number') {
         const wMs = wm.time < 1e12 ? wm.time * 1000 : wm.time;
         wRel = t0Ms !== null ? Number(((wMs - t0Ms) / 1000).toFixed(3)) : 0;
+        if (tMaxMs === null || wMs > tMaxMs) tMaxMs = wMs;
       }
       const data = typeof wm.data === 'string' ? wm.data : '';
+      extractMediasoupCodecs(data, mediasoupCodecs, mediasoupBitrates);
       const parsedWs = parseWsDetectMessage(data);
       const { evName, evPayload } = parsedWs;
       if (parsedWs.isDetect) {
@@ -297,6 +353,7 @@ function analyzeHarFile(harPath) {
       }
       if (evName && !parsedWs.isDetect && evPayload && typeof evPayload === 'object') {
         extractConstraints(evPayload, constraints);
+        extractSessionIdsFromObj(evPayload, sessionIds);
       }
       if (wsTimeline.length < 400) {
         wsTimeline.push({
@@ -324,9 +381,16 @@ function analyzeHarFile(harPath) {
     ? Number(Math.max(0, lastTs - firstTs).toFixed(3))
     : 0;
 
+  const sdpSummary = summarizeSdp(sdpLines);
+  for (const c of mediasoupCodecs) if (!sdpSummary.codecs.includes(c)) sdpSummary.codecs.push(c);
+  for (const b of mediasoupBitrates) if (!sdpSummary.bitrates.includes(b)) sdpSummary.bitrates.push(b);
+
   return {
     file: path.basename(harPath),
     source_path: harPath,
+    started_at: t0Ms !== null ? new Date(t0Ms).toISOString() : null,
+    ended_at: tMaxMs !== null ? new Date(tMaxMs).toISOString() : null,
+    session_ids: [...sessionIds],
     entry_count: entries.length,
     ws_frame_count: totalWsFrames,
     requests: requests.slice(0, 200),
@@ -341,7 +405,7 @@ function analyzeHarFile(harPath) {
       segments,
     },
     sdp_lines: sdpLines,
-    sdp_summary: summarizeSdp(sdpLines),
+    sdp_summary: sdpSummary,
     media_constraints: constraints,
   };
 }

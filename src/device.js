@@ -183,9 +183,45 @@ function buildProbeCommand() {
     'echo "HW=$HW"',
     "VER=$(dpkg-query -W -f='${Version}\\n' com.spectercam.vcam.ios18 2>/dev/null || cat /var/jb/usr/share/specter-vcam/version 2>/dev/null || echo unknown)",
     'echo "VER=$VER"',
-    'for k in poolguard coltag lowlat grain mirror; do V=$(cat /var/jb/tmp/.spcam_$k 2>/dev/null | head -c 4); echo "T_$k=${V:-def}"; done',
-    "CUR=$(ls -t /var/jb/tmp/spcam_media/current.* 2>/dev/null | grep -v '\\.bak' | head -1)",
-    'if [ -n "$CUR" ]; then echo "CLIP_NAME=$(basename "$CUR")"; CSHA=$(sha256sum "$CUR" 2>/dev/null | awk \'{print $1}\' || shasum -a 256 "$CUR" 2>/dev/null | awk \'{print $1}\' || echo unknown); echo "CLIP_SHA=$CSHA"; fi',
+    'for k in poolguard coltag lowlat grain mirror phys_flicker phys_aeawb phys_vignette phys_focus phys_shutter; do V=$(cat /var/jb/tmp/.spcam_$k 2>/dev/null | head -c 4); echo "T_$k=${V:-def}"; done',
+    'RDIR=/var/jb/tmp',
+    'if [ -f /var/jb/tmp/vcam_ring_path ]; then RP=$(cat /var/jb/tmp/vcam_ring_path 2>/dev/null | head -1); if [ -n "$RP" ] && [ -d "$(dirname "$RP")" ]; then RDIR=$(dirname "$RP"); fi; fi',
+    'SRC_MODE=""; SRC_PATH=""',
+    'if [ -f /var/jb/tmp/.spcam_active_src ]; then',
+    '  SRC_MODE=$(grep "^mode=" /var/jb/tmp/.spcam_active_src 2>/dev/null | head -1 | cut -d= -f2-)',
+    '  SRC_PATH=$(grep "^path=" /var/jb/tmp/.spcam_active_src 2>/dev/null | head -1 | cut -d= -f2-)',
+    'fi',
+    'if [ -z "$SRC_MODE" ] || [ -z "$SRC_PATH" ]; then',
+    '  if [ -f "$RDIR/spcam_media/vid_active" ] && [ -f "$RDIR/spcam_media/video" ]; then',
+    '    VEXT=$(awk \'{print $1}\' "$RDIR/spcam_media/video" 2>/dev/null | head -1)',
+    '    if [ -n "$VEXT" ] && [ -f "$RDIR/spcam_media/current.$VEXT" ]; then SRC_MODE="video"; SRC_PATH="$RDIR/spcam_media/current.$VEXT"; fi',
+    '  fi',
+    '  if [ -z "$SRC_MODE" ]; then',
+    '    SFLAG=$(cat "$RDIR/spcam_source" 2>/dev/null | head -c 8)',
+    '    case "$SFLAG" in',
+    '      f*|F*)',
+    '        for ext in jpg jpeg png heic webp bmp; do',
+    '          if [ -f "$RDIR/spcam_media/current.$ext" ]; then SRC_MODE="photo"; SRC_PATH="$RDIR/spcam_media/current.$ext"; break; fi',
+    '        done ;;',
+    '      r*|R*)',
+    '        SRC_MODE="rtmp"; SRC_PATH="rtmp://live" ;;',
+    '    esac',
+    '  fi',
+    'fi',
+    'SRC_MODE=${SRC_MODE:-idle}; SRC_PATH=${SRC_PATH:-none}',
+    'echo "SRC_MODE=$SRC_MODE"',
+    'echo "SRC_PATH=$SRC_PATH"',
+    'if [ -f "$SRC_PATH" ]; then',
+    '  echo "CLIP_NAME=$(basename "$SRC_PATH")"',
+    '  SSHA1=$(sha1sum "$SRC_PATH" 2>/dev/null | awk \'{print $1}\' || shasum -a 1 "$SRC_PATH" 2>/dev/null | awk \'{print $1}\' || openssl sha1 -r "$SRC_PATH" 2>/dev/null | awk \'{print $1}\' || echo unknown)',
+    '  echo "SRC_SHA1=$SSHA1"',
+    'elif [ "$SRC_MODE" = "rtmp" ]; then',
+    '  echo "CLIP_NAME=rtmp://live"',
+    '  echo "SRC_SHA1=live"',
+    'else',
+    '  echo "CLIP_NAME=none"',
+    '  echo "SRC_SHA1=none"',
+    'fi',
     'PS=$(ps ax -o comm= 2>/dev/null || echo "")',
     'echo "SVC_RTMPD=$(echo "$PS" | grep -qi rtmpd && echo up || echo down)"',
     'echo "SVC_BUBBLE=$(echo "$PS" | grep -qiE "specter.*bubble|spcam.*bubble|SpecterCam" && echo up || echo idle)"',
@@ -203,9 +239,16 @@ function parseProbeOutput(info, stdout) {
       info.device_model = friendlyModel(v);
     } else if (k === 'VER') info.build_ver = v;
     else if (k.startsWith('T_')) info[k.slice(2)] = v;
-    else if (k === 'CLIP_NAME') info.clip_name = v;
-    else if (k === 'CLIP_SHA') info.clip_sha8 = v !== 'unknown' ? v.slice(0, 8) : 'unknown';
-    else if (k === 'SVC_RTMPD') info.svc_rtmpd = v;
+    else if (k === 'SRC_MODE') info.source_mode = v || 'idle';
+    else if (k === 'SRC_PATH') info.source_path = v || 'none';
+    else if (k === 'SRC_SHA1') {
+      info.source_sha1 = v || 'none';
+      info.clip_sha8 = (v && v !== 'unknown' && v !== 'none' && v !== 'live') ? v.slice(0, 8) : (v || 'none');
+    } else if (k === 'CLIP_NAME') info.clip_name = v;
+    else if (k === 'CLIP_SHA') {
+      if (!info.source_sha1 || info.source_sha1 === 'none') info.source_sha1 = v;
+      info.clip_sha8 = v !== 'unknown' ? v.slice(0, 8) : 'unknown';
+    } else if (k === 'SVC_RTMPD') info.svc_rtmpd = v;
     else if (k === 'SVC_BUBBLE') info.svc_bubble = v;
     else if (k === 'DUMP_SIZE') info.dev_dump_bytes = Number(v) || 0;
   }
@@ -221,6 +264,8 @@ function emptyProbeInfo(ip) {
     engine_text_sha8: 'unknown',
     engine_mode: 'offline',
     poolguard: '-', coltag: '-', lowlat: '-', grain: '-', mirror: '-',
+    phys_flicker: '-', phys_aeawb: '-', phys_vignette: '-', phys_focus: '-', phys_shutter: '-',
+    source_mode: 'unknown', source_path: 'none', source_sha1: 'none',
     clip_name: 'none', clip_sha8: 'none',
     svc_rtmpd: 'unknown',
     svc_bubble: 'unknown',
@@ -236,8 +281,10 @@ function inspectDylibFile(info, tmpDy) {
     const sha = machoTextSha256(buf);
     if (sha) info.engine_text_sha8 = sha.slice(0, 8);
     const hasDump = buf.includes(Buffer.from('spcam_s1_dump.bin', 'ascii'));
+    const isDev = buf.includes(Buffer.from('DATAOUT-render', 'ascii'))
+      || buf.includes(Buffer.from('spectercam_diag.log', 'ascii'));
     info.has_dumper = hasDump;
-    info.engine_mode = hasDump ? 'DEV' : 'KEYED';
+    info.engine_mode = isDev ? 'DEV' : 'KEYED';
   }
 }
 
@@ -378,24 +425,24 @@ async function probeDeviceAsync(ip, keyPath) {
   return info;
 }
 
-function armDump(ip, keyPath, frames = 60) {
-  const n = Math.max(1, Math.min(180, Number(frames) || 60));
+function armDump(ip, keyPath, frames = 155) {
+  const n = Math.max(1, Math.min(360, Number(frames) || 155));
   const info = probeDevice(ip, keyPath);
   if (!info.online) return { ok: false, message: info.error || 'Device unreachable' };
   if (!info.has_dumper) {
-    return { ok: false, message: 'Phone runs KEYED ship build (.spcam_dump_s1 is DEV-only). Stopwatch, HAR, and verdict logging still work.' };
+    return { ok: false, message: 'Installed SpecterCam build predates slot-1 dumper (upgrade to 2.9.40+ or DEV build). HAR and verdict logging still work.' };
   }
   const r = sshExec(ip, keyPath, `rm -f /var/jb/tmp/spcam_s1_dump.bin /var/jb/tmp/spcam_s1_dump.bin.tmp && echo ${n} > /var/jb/tmp/.spcam_dump_s1`);
   if (r.rc !== 0) return { ok: false, message: r.stderr || 'Failed to arm dump' };
   return { ok: true, message: `Armed ${n}-frame NV12 dump on ${info.device_model} (${ip}).` };
 }
 
-async function armDumpAsync(ip, keyPath, frames = 60) {
-  const n = Math.max(1, Math.min(180, Number(frames) || 60));
+async function armDumpAsync(ip, keyPath, frames = 155) {
+  const n = Math.max(1, Math.min(360, Number(frames) || 155));
   const info = await probeDeviceAsync(ip, keyPath);
   if (!info.online) return { ok: false, message: info.error || 'Device unreachable' };
   if (!info.has_dumper) {
-    return { ok: false, message: 'Phone runs KEYED ship build (.spcam_dump_s1 is DEV-only). Stopwatch, HAR, and verdict logging still work.' };
+    return { ok: false, message: 'Installed SpecterCam build predates slot-1 dumper (upgrade to 2.9.40+ or DEV build). HAR and verdict logging still work.' };
   }
   const r = await sshExecAsync(ip, keyPath, `rm -f /var/jb/tmp/spcam_s1_dump.bin /var/jb/tmp/spcam_s1_dump.bin.tmp && echo ${n} > /var/jb/tmp/.spcam_dump_s1`);
   if (r.rc !== 0) return { ok: false, message: r.stderr || 'Failed to arm dump' };
@@ -407,6 +454,10 @@ module.exports = {
   parseTarget,
   buildSshArgs,
   buildScpArgs,
+  buildProbeCommand,
+  parseProbeOutput,
+  emptyProbeInfo,
+  inspectDylibFile,
   friendlyModel,
   probeDevice,
   probeDeviceAsync,

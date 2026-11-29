@@ -14,7 +14,7 @@
     <div class="brand">
       <span class="brand-mark" data-icon="aperture" data-size="15"></span>
       <span class="brand-name">SpecterCam Studio</span>
-      <span class="brand-ver num" id="top_ver">v1.2.0</span>
+      <span class="brand-ver num" id="top_ver">v1.3.0</span>
     </div>
 
     <!-- Live Proxy Indicator Chip -->
@@ -56,6 +56,10 @@
         <span data-icon="radio" data-size="16"></span>
         <span class="nav-lbl">Live Capture</span>
       </button>
+      <button class="nav-item" data-view="passfail" type="button">
+        <span data-icon="columns" data-size="16"></span>
+        <span class="nav-lbl">Pass vs Fail</span>
+      </button>
       <button class="nav-item" data-view="tester" type="button">
         <span data-icon="camera" data-size="16"></span>
         <span class="nav-lbl">Camera Tester</span>
@@ -94,7 +98,7 @@
 
       <div class="updater-box" id="updater_box">
         <div class="updater-row">
-          <span class="updater-ver num" id="side_ver">v1.2.0</span>
+          <span class="updater-ver num" id="side_ver">v1.3.0</span>
           <button class="link-btn" id="btn_check_update" type="button">Check for Updates</button>
         </div>
         <div class="updater-msg" id="updater_msg" hidden></div>
@@ -329,7 +333,7 @@
                 <input class="switch" type="checkbox" id="f_arm_dump">
                 <div>
                   <span class="switch-title" id="dump_strip_title">Arm 155-frame NV12 dump on Start</span>
-                  <span class="switch-sub" id="dump_strip_hint">DEV build required for on-device NV12 dumps.</span>
+                  <span class="switch-sub" id="dump_strip_hint">Works on SpecterCam 2.9.40+ (KEYED and DEV) behind .spcam_dump_s1.</span>
                 </div>
               </label>
             </div>
@@ -343,6 +347,119 @@
             <div class="activity-list" id="activity_log"></div>
           </div>
         </aside>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 1.25: PASS VS FAIL DECISION SCREEN ==================== -->
+    <section class="view" id="view_passfail">
+      <div class="page-head">
+        <div>
+          <h1>Pass vs Fail</h1>
+          <p class="page-sub">Decision readout on delivered stream metrics (luma std, frame-diff mean, near-duplicate %) and all 11 vendor checks. Document Expired attempts are excluded from capture statistics.</p>
+        </div>
+        <div class="page-actions">
+          <label class="pf-toggle-lbl">
+            <input type="checkbox" id="pf_show_excluded">
+            <span>Show Document Expired</span>
+          </label>
+          <button class="btn btn-sm" id="btn_pf_refresh" type="button">
+            <span data-icon="refresh" data-size="13"></span>
+            <span>Refresh</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Capture Stats Bar -->
+      <div class="pf-kpi-bar" id="pf_kpi_bar"></div>
+
+      <!-- The 3 Readout Numbers: Pass vs Fail vs Sensor Reference -->
+      <div class="pf-three-grid" id="pf_three_grid"></div>
+
+      <!-- Head-to-Head + 11 Checks Matrix -->
+      <div class="panel pf-panel">
+        <div class="panel-head">
+          <div>
+            <h2>11-Check Pass vs Fail Matrix</h2>
+            <p class="panel-sub">Liveness is Check #1 (primary readout). Select any passing and failing run to compare side by side.</p>
+          </div>
+          <div class="pf-h2h-picks">
+            <div class="field inline-field">
+              <label class="field-lbl" for="pf_sel_pass">Pass Run</label>
+              <select class="inp sel sel-sm" id="pf_sel_pass"></select>
+            </div>
+            <div class="field inline-field">
+              <label class="field-lbl" for="pf_sel_fail">Fail Run</label>
+              <select class="inp sel sel-sm" id="pf_sel_fail"></select>
+            </div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th style="width:36px">#</th>
+                <th>Verification Check</th>
+                <th>Pass Run</th>
+                <th>Fail Run</th>
+                <th class="r">Eligible Pass Rate</th>
+              </tr>
+            </thead>
+            <tbody id="pf_checks_body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Capture-Eligible Runs Ledger -->
+      <div class="panel pf-panel">
+        <div class="panel-head">
+          <div>
+            <h2>Capture Runs Ledger</h2>
+            <p class="panel-sub" id="pf_runs_sub">All capture-eligible runs with physics levels, actual playing source, and the 3 stream metrics.</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th>Run</th>
+                <th>Outcome</th>
+                <th>Actual Source</th>
+                <th>Physics (fl/ae/vi/fo/sh)</th>
+                <th class="r">Luma Std</th>
+                <th class="r">Frame-Diff</th>
+                <th class="r">Near-Dup</th>
+                <th>Liveness / 11</th>
+              </tr>
+            </thead>
+            <tbody id="pf_runs_body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Multi-Attempt PDF History Rollup -->
+      <div class="panel pf-panel" id="pf_attempts_panel" hidden>
+        <div class="panel-head">
+          <div>
+            <h2>Multi-Attempt Vendor PDF History</h2>
+            <p class="panel-sub">Current and "Other attempts" extracted from attached vendor reports across the same identity.</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th>Run</th>
+                <th>Timestamp</th>
+                <th>Transaction ID</th>
+                <th>Session</th>
+                <th>Liveness</th>
+                <th>11 Checks</th>
+                <th>Stats Status</th>
+              </tr>
+            </thead>
+            <tbody id="pf_attempts_body"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -491,6 +608,10 @@
             <span data-icon="folder" data-size="13"></span>
             <span>Open Run Folder</span>
           </button>
+          <button class="btn btn-sm" id="btn_attach_bundle" type="button" title="Attach LivenessVideo, Portrait, SelfiePhoto, and Vendor PDF into this run folder">
+            <span data-icon="upload" data-size="13"></span>
+            <span>Attach Bundle</span>
+          </button>
           <button class="btn btn-sm btn-primary" id="btn_attach_pdf" type="button">
             <span data-icon="shield" data-size="13"></span>
             <span id="btn_attach_pdf_lbl">Attach Vendor PDF</span>
@@ -498,7 +619,10 @@
         </div>
       </div>
 
-      <!-- Vendor PDF 11-Check & Liveness Readout Section -->
+      <!-- Backend Bundle (LivenessVideo 3-Metric Readout + Portrait + SelfiePhoto) -->
+      <div id="oracle_bundle_wrap" hidden></div>
+
+      <!-- Vendor PDF 11-Check & Multi-Attempt Liveness Readout Section -->
       <div id="oracle_pdf_wrap" hidden></div>
 
       <!-- Empty state -->
@@ -812,7 +936,7 @@
         <div class="set-group-head">Software Updates</div>
         <div class="set-body update-modal-row">
           <div>
-            <b id="modal_upd_ver">SpecterCam Studio v1.2.0</b>
+            <b id="modal_upd_ver">SpecterCam Studio v1.3.0</b>
             <div class="field-hint" id="modal_upd_status">Checks GitHub Releases (aaronvstory/spectercam-studio) with staged Restart &amp; Update.</div>
           </div>
           <div class="update-modal-btns">

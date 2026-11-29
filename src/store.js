@@ -5,10 +5,14 @@ const path = require('path');
 const CSV_FIELDS = [
   'timestamp', 'label', 'build_ver', 'engine_text_sha8', 'engine_mode',
   'poolguard', 'coltag', 'lowlat', 'grain', 'mirror',
+  'phys_flicker', 'phys_aeawb', 'phys_vignette', 'phys_focus', 'phys_shutter',
+  'source_mode', 'source_path', 'source_sha1',
   'clip_name', 'clip_sha8',
   'pre_b3_int', 'post_b3_int', 'post_b3_ratio', 'post_lag1', 'post_8x8_db',
   'pre_hf_lap', 'pre_hf_hp', 'verdict', 'mask_present', 'notes',
-  'vp8_profile', 'liveness_status', 'pdf_checks', 'cadence_6hz_db', 'mod5_ratio', 'run_folder',
+  'vp8_profile', 'liveness_status', 'pdf_checks', 'cadence_6hz_db', 'mod5_ratio',
+  'vid_luma_std', 'vid_frame_diff', 'vid_near_dup_pct', 'vid_near_dup_text', 'vid_frames',
+  'doc_expired_only', 'run_folder',
 ];
 
 function csvEscape(v) {
@@ -108,6 +112,18 @@ class RunStore {
     const dirOracle = runDir ? path.join(runDir, 'oracle.json') : null;
     const dirPdf = runDir ? path.join(runDir, 'vendor_report.pdf') : null;
 
+    const findBundleFile = (prefix, exts) => {
+      if (!runDir || !fs.existsSync(runDir)) return null;
+      for (const ext of exts) {
+        const p = path.join(runDir, `${prefix}${ext}`);
+        if (fs.existsSync(p)) return p;
+      }
+      return null;
+    };
+    const livenessVideoPath = findBundleFile('liveness_video', ['.webm', '.mp4', '.mov', '.mkv']);
+    const portraitPath = findBundleFile('portrait', ['.jpg', '.jpeg', '.png', '.webp']);
+    const selfiePhotoPath = findBundleFile('selfie_photo', ['.jpg', '.jpeg', '.png', '.webp']);
+
     return {
       runDir,
       binPath: (dirBin && fs.existsSync(dirBin)) ? dirBin : (fs.existsSync(flatBin) ? flatBin : null),
@@ -115,17 +131,23 @@ class RunStore {
       oraclePath: (dirOracle && fs.existsSync(dirOracle)) ? dirOracle : null,
       jsonPath: (dirOracle && fs.existsSync(dirOracle)) ? dirOracle : (fs.existsSync(flatJson) ? flatJson : null),
       pdfPath: (dirPdf && fs.existsSync(dirPdf)) ? dirPdf : null,
+      livenessVideoPath,
+      portraitPath,
+      selfiePhotoPath,
     };
   }
 
   hasArtifacts(label) {
-    if (!label) return { bin: false, har: false, json: false, pdf: false, folder: false, runDir: null };
+    if (!label) return { bin: false, har: false, json: false, pdf: false, video: false, portrait: false, selfie: false, folder: false, runDir: null };
     const fp = this.getRunFilePaths(label);
     return {
       bin: !!fp.binPath,
       har: !!fp.harPath,
       json: !!fp.jsonPath,
       pdf: !!fp.pdfPath,
+      video: !!fp.livenessVideoPath,
+      portrait: !!fp.portraitPath,
+      selfie: !!fp.selfiePhotoPath,
       folder: !!fp.runDir,
       runDir: fp.runDir,
     };
@@ -261,6 +283,12 @@ class RunStore {
         if (patch.post_b3_ratio !== undefined) rows[i].post_b3_ratio = String(patch.post_b3_ratio).slice(0, 24);
         if (patch.post_lag1 !== undefined) rows[i].post_lag1 = String(patch.post_lag1).slice(0, 24);
         if (patch.post_8x8_db !== undefined) rows[i].post_8x8_db = String(patch.post_8x8_db).slice(0, 24);
+        if (patch.vid_luma_std !== undefined) rows[i].vid_luma_std = String(patch.vid_luma_std).slice(0, 24);
+        if (patch.vid_frame_diff !== undefined) rows[i].vid_frame_diff = String(patch.vid_frame_diff).slice(0, 24);
+        if (patch.vid_near_dup_pct !== undefined) rows[i].vid_near_dup_pct = String(patch.vid_near_dup_pct).slice(0, 24);
+        if (patch.vid_near_dup_text !== undefined) rows[i].vid_near_dup_text = String(patch.vid_near_dup_text).slice(0, 32);
+        if (patch.vid_frames !== undefined) rows[i].vid_frames = String(patch.vid_frames).slice(0, 16);
+        if (patch.doc_expired_only !== undefined) rows[i].doc_expired_only = String(patch.doc_expired_only).slice(0, 8);
         updated = rows[i];
         break;
       }
@@ -295,9 +323,8 @@ class RunStore {
   rewriteMarkdown() {
     const rows = this.listRows();
     const hdr = [
-      'Time', 'Label', 'Ver', '__text', 'Mode', 'pg/ct/ll/gr/mir', 'Profile',
-      'Pre b3', 'Post b3', 'Ratio', 'Post lag1', 'Post 8x8', '6Hz / mod5',
-      'Liveness', 'PDF Checks', 'Verdict', 'Mask', 'Folder', 'Notes',
+      'Time', 'Label', 'Ver', 'Mode', 'pg/ct/ll/gr/mir', 'Physics (fl/ae/vi/fo/sh)',
+      'Source', 'Luma Std', 'Frame-Diff', 'Near-Dup', 'Liveness', 'PDF Checks', 'Verdict', 'Notes',
     ];
     const lines = [
       '# SpecterCam Studio Run Manifest',
@@ -308,14 +335,15 @@ class RunStore {
       '|' + hdr.map(() => '---').join('|') + '|',
     ];
     for (const r of rows) {
-      const tun = `${r.poolguard}/${r.coltag}/${r.lowlat}/${r.grain}/${r.mirror}`;
-      const cad = (r.cadence_6hz_db && r.cadence_6hz_db !== '-') || (r.mod5_ratio && r.mod5_ratio !== '-')
-        ? `${r.cadence_6hz_db || '-'} / ${r.mod5_ratio || '-'}`
-        : '-';
+      const tun = `${r.poolguard || '-'}/${r.coltag || '-'}/${r.lowlat || '-'}/${r.grain || '-'}/${r.mirror || '-'}`;
+      const phys = `${r.phys_flicker || '-'}/${r.phys_aeawb || '-'}/${r.phys_vignette || '-'}/${r.phys_focus || '-'}/${r.phys_shutter || '-'}`;
+      const srcStr = r.source_path && r.source_path !== '-' && r.source_path !== 'none'
+        ? `${r.source_mode || ''} ${path.basename(r.source_path)} (${(r.source_sha1 || '').slice(0, 8)})`.trim()
+        : (r.clip_name || '-');
       const cells = [
-        r.timestamp, r.label, r.build_ver, r.engine_text_sha8, r.engine_mode, tun, r.vp8_profile || '-',
-        r.pre_b3_int, r.post_b3_int, r.post_b3_ratio, r.post_lag1, r.post_8x8_db, cad,
-        r.liveness_status || '-', r.pdf_checks || '-', r.verdict, r.mask_present, r.run_folder || '-',
+        r.timestamp, r.label, r.build_ver, r.engine_mode, tun, phys, srcStr,
+        r.vid_luma_std || '-', r.vid_frame_diff || '-', r.vid_near_dup_text || '-',
+        r.liveness_status || '-', r.pdf_checks || '-', r.verdict,
         (r.notes || '').replace(/\|/g, '/'),
       ].map((v) => v || '-');
       lines.push('| ' + cells.join(' | ') + ' |');

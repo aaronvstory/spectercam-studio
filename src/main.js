@@ -1,4 +1,5 @@
 'use strict';
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -38,6 +39,111 @@ let tester = null;
 let updateInfo = null;
 let stagedUpdate = null;
 let updateStatus = { state: 'idle' };
+let livenessDeviceSnapshot = null;
+let livenessProbeStarted = false;
+let livenessProbePromise = null;
+let captureSeq = 0;
+
+const VIDEO_EXTS = new Set(['.webm', '.mp4', '.mov', '.mkv']);
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+
+function safeFileSize(fp) {
+  if (!fp) return 0;
+  try {
+    return fs.statSync(fp).size || 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function hashSessionIds(ids) {
+  if (!Array.isArray(ids) || !ids.length) return [];
+  return ids.slice(0, 32).map((s) =>
+    crypto.createHash('sha256').update(String(s)).digest('hex').slice(0, 12)
+  );
+}
+
+function classifyBundleFiles(inputPaths) {
+  const flat = [];
+  for (const raw of (inputPaths || [])) {
+    if (!raw) continue;
+    let st = null;
+    try { st = fs.statSync(raw); } catch (_) { continue; }
+    if (st.isDirectory()) {
+      let names = [];
+      try { names = fs.readdirSync(raw); } catch (_) { continue; }
+      for (const name of names) {
+        const child = path.join(raw, name);
+        try { if (fs.statSync(child).isFile()) flat.push(child); } catch (_) {}
+      }
+    } else if (st.isFile()) {
+      flat.push(raw);
+    }
+  }
+  const res = { livenessVideo: null, portrait: null, selfiePhoto: null, pdf: null, bin: null, har: null };
+  const unassignedImages = [];
+  for (const fp of flat) {
+    const ext = path.extname(fp).toLowerCase();
+    const base = path.basename(fp).toLowerCase();
+    if (ext === '.pdf' && !res.pdf) res.pdf = fp;
+    else if (ext === '.bin' && !res.bin) res.bin = fp;
+    else if (ext === '.har' && !res.har) res.har = fp;
+    else if (VIDEO_EXTS.has(ext) && (!res.livenessVideo || base.includes('liveness'))) res.livenessVideo = fp;
+    else if (IMAGE_EXTS.has(ext)) {
+      if (base.includes('portrait') && !res.portrait) res.portrait = fp;
+      else if (base.includes('selfie') && !res.selfiePhoto) res.selfiePhoto = fp;
+      else unassignedImages.push(fp);
+    }
+  }
+  for (const img of unassignedImages) {
+    if (!res.portrait) res.portrait = img;
+    else if (!res.selfiePhoto) res.selfiePhoto = img;
+  }
+  return res;
+}
+
+function imageFileToDataUrl(fp) {
+  if (!fp || !fs.existsSync(fp)) return null;
+  try {
+    const sz = fs.statSync(fp).size;
+    if (sz > 8 * 1024 * 1024) return null;
+    const ext = path.extname(fp).toLowerCase();
+    const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    return `data:${mime};base64,${fs.readFileSync(fp).toString('base64')}`;
+  } catch (_) {
+    return null;
+  }
+}
+
+function readBundleInfo(paths) {
+  if (!paths) return null;
+  const hasAny = Boolean(paths.livenessVideoPath || paths.portraitPath || paths.selfiePhotoPath || paths.pdfPath);
+  if (!hasAny) return null;
+  return {
+    liveness_video: paths.livenessVideoPath && fs.existsSync(paths.livenessVideoPath) ? {
+      name: path.basename(paths.livenessVideoPath),
+      path: paths.livenessVideoPath,
+      size: safeFileSize(paths.livenessVideoPath),
+    } : null,
+    portrait: paths.portraitPath && fs.existsSync(paths.portraitPath) ? {
+      name: path.basename(paths.portraitPath),
+      path: paths.portraitPath,
+      size: safeFileSize(paths.portraitPath),
+      data_url: imageFileToDataUrl(paths.portraitPath),
+    } : null,
+    selfie_photo: paths.selfiePhotoPath && fs.existsSync(paths.selfiePhotoPath) ? {
+      name: path.basename(paths.selfiePhotoPath),
+      path: paths.selfiePhotoPath,
+      size: safeFileSize(paths.selfiePhotoPath),
+      data_url: imageFileToDataUrl(paths.selfiePhotoPath),
+    } : null,
+    vendor_pdf: paths.pdfPath && fs.existsSync(paths.pdfPath) ? {
+      name: path.basename(paths.pdfPath),
+      path: paths.pdfPath,
+      size: safeFileSize(paths.pdfPath),
+    } : null,
+  };
+}
 
 function sendToRenderer(channel, payload) {
   if (mainWin && !mainWin.isDestroyed()) {
@@ -126,11 +232,11 @@ function buildComparison(benchData, baseline) {
   };
 }
 
-function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, baseline, harData, pdfData }) {
+function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, baseline, harData, pdfData, deliveredVideo, bundleFiles }) {
   const comparison = buildComparison(metrics, baseline);
   const oracle = bench.evaluateOracleVerdict(metrics, baseline);
   return {
-    schema_version: '1.2.0',
+    schema_version: '1.3.0',
     label,
     run_folder: runFolder || '',
     created_at: new Date().toISOString(),
@@ -140,8 +246,13 @@ function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, 
     comparison,
     ratios: comparison ? comparison.ratios : [],
     oracle,
+    delivered_video: deliveredVideo || null,
+    bundle_files: bundleFiles || null,
     har_summary: harData ? {
       file: harData.file,
+      started_at: harData.started_at || null,
+      ended_at: harData.ended_at || null,
+      session_id_hashes: hashSessionIds(harData.session_ids),
       entry_count: harData.entry_count,
       ws_frame_count: harData.ws_frame_count,
       detect_summary: harData.detect_summary,
@@ -199,7 +310,7 @@ async function ensureProxyListening(portOverride) {
   }
 }
 
-async function saveRunInternal(payload) {
+async function saveRunInternal(payload, internalOpts = {}) {
   const label = sanitizeLabel(payload.label);
   const cfg = loadSettings();
   const ip = payload.ip !== undefined ? payload.ip : cfg.ip;
@@ -211,15 +322,19 @@ async function saveRunInternal(payload) {
     ? parseSize(payload.size)
     : (profSpec ? [profSpec.width, profSpec.height] : parseSize(cfg.size));
 
-  const runFolderObj = payload.runFolder || store.createRunFolder(label);
+  const runFolderObj = internalOpts.runFolder || store.createRunFolder(label);
   const { folderName, folderPath } = runFolderObj;
 
   let info = {
     build_ver: 'offline', engine_text_sha8: 'offline', engine_mode: 'offline',
     poolguard: '-', coltag: '-', lowlat: '-', grain: '-', mirror: '-',
+    phys_flicker: '-', phys_aeawb: '-', phys_vignette: '-', phys_focus: '-', phys_shutter: '-',
+    source_mode: 'unknown', source_path: '-', source_sha1: '-',
     clip_name: '-', clip_sha8: '-', has_dumper: false,
   };
-  if (ip) {
+  if (internalOpts.deviceOverride && internalOpts.deviceOverride.online) {
+    info = internalOpts.deviceOverride;
+  } else if (ip) {
     const probed = await device.probeDeviceAsync(ip, sshKey);
     if (probed.online) info = probed;
   }
@@ -246,6 +361,9 @@ async function saveRunInternal(payload) {
     }
   }
 
+  const baseline = store.getBaseline();
+  const harData = harLocal ? har.analyzeHarFile(harLocal) : null;
+
   let pdfLocal = null;
   let pdfData = null;
   if (payload.pdfPath && fs.existsSync(payload.pdfPath)) {
@@ -254,13 +372,43 @@ async function saveRunInternal(payload) {
       fs.copyFileSync(payload.pdfPath, pdfLocal);
     }
     try {
-      pdfData = pdfParser.parseVendorPdf(pdfLocal);
+      pdfData = pdfParser.parseVendorPdf(pdfLocal, { harData });
     } catch (_) {
       pdfData = null;
     }
   }
 
-  const baseline = store.getBaseline();
+  let livenessVideoLocal = null;
+  let deliveredVideo = null;
+  if (payload.livenessVideoPath && fs.existsSync(payload.livenessVideoPath)) {
+    const vExt = path.extname(payload.livenessVideoPath).toLowerCase() || '.webm';
+    livenessVideoLocal = path.join(folderPath, `liveness_video${vExt}`);
+    if (path.resolve(payload.livenessVideoPath) !== path.resolve(livenessVideoLocal)) {
+      fs.copyFileSync(payload.livenessVideoPath, livenessVideoLocal);
+    }
+    try {
+      deliveredVideo = await bench.analyzeDeliveredVideoAsync(livenessVideoLocal, { baseline });
+    } catch (_) {
+      deliveredVideo = null;
+    }
+  }
+  let portraitLocal = null;
+  if (payload.portraitPath && fs.existsSync(payload.portraitPath)) {
+    const pExt = path.extname(payload.portraitPath).toLowerCase() || '.jpg';
+    portraitLocal = path.join(folderPath, `portrait${pExt}`);
+    if (path.resolve(payload.portraitPath) !== path.resolve(portraitLocal)) {
+      fs.copyFileSync(payload.portraitPath, portraitLocal);
+    }
+  }
+  let selfieLocal = null;
+  if (payload.selfiePhotoPath && fs.existsSync(payload.selfiePhotoPath)) {
+    const sExt = path.extname(payload.selfiePhotoPath).toLowerCase() || '.jpg';
+    selfieLocal = path.join(folderPath, `selfie_photo${sExt}`);
+    if (path.resolve(payload.selfiePhotoPath) !== path.resolve(selfieLocal)) {
+      fs.copyFileSync(payload.selfiePhotoPath, selfieLocal);
+    }
+  }
+
   let metrics = null;
   if (dumpLocal) {
     metrics = await bench.benchDumpFileAsync(dumpLocal, {
@@ -272,10 +420,16 @@ async function saveRunInternal(payload) {
     });
   }
 
-  const harData = harLocal ? har.analyzeHarFile(harLocal) : null;
   const detectObserved = harData && harData.detect_summary && harData.detect_summary.total_frames > 0
     ? 'yes'
     : String(payload.mask || 'no').slice(0, 16);
+
+  const bundleFiles = {
+    liveness_video: livenessVideoLocal ? path.basename(livenessVideoLocal) : null,
+    portrait: portraitLocal ? path.basename(portraitLocal) : null,
+    selfie_photo: selfieLocal ? path.basename(selfieLocal) : null,
+    vendor_pdf: pdfLocal ? path.basename(pdfLocal) : null,
+  };
 
   const oracleBundle = buildOracleBundle({
     label,
@@ -286,6 +440,8 @@ async function saveRunInternal(payload) {
     baseline,
     harData,
     pdfData,
+    deliveredVideo,
+    bundleFiles,
   });
   fs.writeFileSync(path.join(folderPath, 'oracle.json'), JSON.stringify(oracleBundle, null, 2), 'utf8');
 
@@ -317,6 +473,13 @@ async function saveRunInternal(payload) {
     }
   }
 
+  const streamSrc = deliveredVideo || (metrics && metrics.post_vp8 && metrics.post_vp8.metrics && metrics.post_vp8.metrics.bench2) || (metrics && metrics.bench2) || null;
+  const vidLumaStd = streamSrc && typeof streamSrc.luma_std === 'number' ? streamSrc.luma_std.toFixed(3) : '-';
+  const vidFrameDiff = streamSrc && typeof streamSrc.frame_diff_mean === 'number' ? streamSrc.frame_diff_mean.toFixed(3) : '-';
+  const vidNearDupPct = streamSrc && typeof streamSrc.near_dup_pct === 'number' ? `${streamSrc.near_dup_pct.toFixed(1)}%` : '-';
+  const vidNearDupText = streamSrc && streamSrc.near_dup_text ? streamSrc.near_dup_text : '-';
+  const vidFrames = deliveredVideo ? String(deliveredVideo.frame_count) : (metrics && metrics.bench1 ? String(metrics.bench1.frames) : '-');
+
   const row = {
     timestamp: new Date().toISOString().slice(0, 16).replace('T', ' '),
     label,
@@ -328,6 +491,14 @@ async function saveRunInternal(payload) {
     lowlat: info.lowlat,
     grain: info.grain,
     mirror: info.mirror,
+    phys_flicker: info.phys_flicker || '-',
+    phys_aeawb: info.phys_aeawb || '-',
+    phys_vignette: info.phys_vignette || '-',
+    phys_focus: info.phys_focus || '-',
+    phys_shutter: info.phys_shutter || '-',
+    source_mode: info.source_mode || 'unknown',
+    source_path: info.source_path || '-',
+    source_sha1: info.source_sha1 || '-',
     clip_name: info.clip_name,
     clip_sha8: info.clip_sha8,
     pre_b3_int: preB3,
@@ -345,6 +516,12 @@ async function saveRunInternal(payload) {
     pdf_checks: pdfData ? pdfData.summary.score_text : '-',
     cadence_6hz_db: cad6Hz,
     mod5_ratio: mod5Str,
+    vid_luma_std: vidLumaStd,
+    vid_frame_diff: vidFrameDiff,
+    vid_near_dup_pct: vidNearDupPct,
+    vid_near_dup_text: vidNearDupText,
+    vid_frames: vidFrames,
+    doc_expired_only: pdfData && pdfData.is_document_expired ? 'yes' : 'no',
     run_folder: folderName,
   };
   store.appendRow(row);
@@ -361,9 +538,12 @@ async function saveRunInternal(payload) {
       runDir: folderPath,
       runFolder: folderName,
       manifest: row,
+      device: info,
       bench: metrics,
       comparison: oracleBundle.comparison,
       oracle: oracleBundle.oracle,
+      delivered_video: deliveredVideo,
+      bundle: readBundleInfo(store.getRunFilePaths(label)),
       har: harData,
       pdf: pdfData,
     },
@@ -468,7 +648,21 @@ app.whenReady().then(async () => {
   store = new RunStore(runsDir, bundledBase);
 
   proxy = new CaptureProxy();
-  proxy.on('stats', (st) => sendToRenderer('studio:proxy-stats', st));
+  proxy.on('stats', (st) => {
+    sendToRenderer('studio:proxy-stats', st);
+    // Snapshot actual engine source + physics flags the instant WebSocket detect starts (during liveness!)
+    if (proxy.recording && st && st.detectEvents > 0 && !livenessProbeStarted) {
+      livenessProbeStarted = true;
+      const mySeq = captureSeq;
+      const cfg = loadSettings();
+      if (cfg.ip) {
+        livenessProbePromise = device.probeDeviceAsync(cfg.ip, cfg.sshKey).then((snap) => {
+          if (mySeq === captureSeq && snap && snap.online) livenessDeviceSnapshot = snap;
+          return snap;
+        }).catch(() => null);
+      }
+    }
+  });
   await ensureProxyListening().catch((e) => console.warn('proxy start:', e.message));
 
   tester = new CameraTesterServer();
@@ -561,6 +755,10 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('studio:proxyStartCapture', async (_, { armDevDump = false, vp8Profile } = {}) => {
     try {
+      captureSeq++;
+      livenessDeviceSnapshot = null;
+      livenessProbeStarted = false;
+      livenessProbePromise = null;
       await ensureProxyListening();
       const status = proxy.beginRecording();
       const cfg = loadSettings();
@@ -588,13 +786,37 @@ app.whenReady().then(async () => {
     if (!hasTraffic && payload.harPath && fs.existsSync(payload.harPath)) {
       fs.copyFileSync(payload.harPath, harDest);
     }
+    const pendingProbe = livenessProbePromise;
+    if (pendingProbe && !livenessDeviceSnapshot) {
+      await Promise.race([pendingProbe, new Promise((r) => setTimeout(r, 3000))]).catch(() => {});
+    }
+    const snap = livenessDeviceSnapshot;
+    captureSeq++;
+    livenessDeviceSnapshot = null;
+    livenessProbeStarted = false;
+    livenessProbePromise = null;
     const saved = await saveRunInternal({
       ...payload,
       label,
-      runFolder,
       harPath: fs.existsSync(harDest) ? harDest : payload.harPath,
+    }, {
+      runFolder,
+      deviceOverride: snap || null,
     });
     return { ...saved, captureStats: cap.stats, proxyStatus: proxy.getStatus() };
+  });
+
+  ipcMain.handle('studio:pickFiles', async (_, { title, filters } = {}) => {
+    const r = await dialog.showOpenDialog(mainWin, {
+      title: title || 'Select backend bundle files (LivenessVideo, Portrait, SelfiePhoto, PDF)',
+      properties: ['openFile', 'multiSelections'],
+      filters: filters || [
+        { name: 'Verification Bundle', extensions: ['webm', 'mp4', 'mov', 'mkv', 'pdf', 'jpg', 'jpeg', 'png', 'webp', 'bin', 'har'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    if (r.canceled || !r.filePaths.length) return [];
+    return r.filePaths.map((fp) => ({ path: fp, name: path.basename(fp), size: safeFileSize(fp) }));
   });
 
   ipcMain.handle('studio:pickFile', async (_, { title, filters } = {}) => {
@@ -605,7 +827,7 @@ app.whenReady().then(async () => {
     });
     if (r.canceled || !r.filePaths.length) return null;
     const fp = r.filePaths[0];
-    return { path: fp, name: path.basename(fp), size: fs.statSync(fp).size };
+    return { path: fp, name: path.basename(fp), size: safeFileSize(fp) };
   });
 
   ipcMain.handle('studio:pickDirectory', async (_, { title } = {}) => {
@@ -700,11 +922,15 @@ app.whenReady().then(async () => {
 
     let benchData = null;
     let pdfData = null;
+    let deliveredVideo = null;
+    let deviceInfo = null;
     if (paths.jsonPath && fs.existsSync(paths.jsonPath)) {
       const parsed = JSON.parse(fs.readFileSync(paths.jsonPath, 'utf8'));
-      if (parsed && parsed.schema_version && ('bench' in parsed || 'vendor_pdf' in parsed)) {
+      if (parsed && parsed.schema_version && ('bench' in parsed || 'vendor_pdf' in parsed || 'delivered_video' in parsed)) {
         benchData = parsed.bench || null;
         pdfData = parsed.vendor_pdf || null;
+        deliveredVideo = parsed.delivered_video || null;
+        deviceInfo = parsed.device || null;
       } else if (parsed && parsed.bench1) {
         benchData = parsed;
       }
@@ -716,18 +942,30 @@ app.whenReady().then(async () => {
         profile: (manifest && manifest.vp8_profile) || cfg.vp8Profile || 'ingest',
       });
     }
-    if (!pdfData && paths.pdfPath && fs.existsSync(paths.pdfPath)) {
-      try { pdfData = pdfParser.parseVendorPdf(paths.pdfPath); } catch (_) {}
+    if (!deliveredVideo && paths.livenessVideoPath && fs.existsSync(paths.livenessVideoPath)) {
+      try {
+        deliveredVideo = await bench.analyzeDeliveredVideoAsync(paths.livenessVideoPath, { baseline });
+      } catch (_) {}
     }
     const harData = paths.harPath && fs.existsSync(paths.harPath) ? har.analyzeHarFile(paths.harPath) : null;
+    if (!pdfData && paths.pdfPath && fs.existsSync(paths.pdfPath)) {
+      try { pdfData = pdfParser.parseVendorPdf(paths.pdfPath, { harData }); } catch (_) {}
+    } else if (pdfData && harData && !Array.isArray(pdfData.attempts) && paths.pdfPath && fs.existsSync(paths.pdfPath)) {
+      try { pdfData = pdfParser.parseVendorPdf(paths.pdfPath, { harData }); } catch (_) {}
+    } else if (pdfData && harData && Array.isArray(pdfData.attempts)) {
+      pdfParser.linkAttemptsToHar(pdfData, harData);
+    }
     return {
       label,
       runDir: paths.runDir,
       runFolder: paths.runDir ? path.basename(paths.runDir) : '',
       manifest,
+      device: deviceInfo,
       bench: benchData,
       comparison: buildComparison(benchData, baseline),
       oracle: bench.evaluateOracleVerdict(benchData, baseline),
+      delivered_video: deliveredVideo,
+      bundle: readBundleInfo(paths),
       har: harData,
       pdf: pdfData,
     };
@@ -738,58 +976,333 @@ app.whenReady().then(async () => {
     return loadRunAnalysis(label);
   });
 
-  ipcMain.handle('studio:attachVendorPdf', async (_, { label, pdfPath } = {}) => {
+  async function attachFilesToRun(label, inputPaths) {
     if (!LABEL_RE.test(String(label || ''))) return { ok: false, error: 'Invalid run label.' };
-    if (!pdfPath || !fs.existsSync(pdfPath)) return { ok: false, error: 'PDF file not found.' };
     const manifest = store.findRow(label);
     if (!manifest) return { ok: false, error: `Run "${label}" not found.` };
-    try {
-      const { folderName, folderPath } = store.ensureRunDir(label);
+    const classified = classifyBundleFiles(inputPaths);
+    if (!classified.livenessVideo && !classified.portrait && !classified.selfiePhoto && !classified.pdf) {
+      return { ok: false, error: 'No supported bundle files found (LivenessVideo, Portrait, SelfiePhoto, or Vendor PDF).' };
+    }
+
+    const { folderName, folderPath } = store.ensureRunDir(label);
+    const baseline = store.getBaseline();
+    const existingPaths = store.getRunFilePaths(label);
+    const harData = existingPaths.harPath && fs.existsSync(existingPaths.harPath)
+      ? har.analyzeHarFile(existingPaths.harPath)
+      : null;
+
+    const oraclePath = path.join(folderPath, 'oracle.json');
+    let bundle = null;
+    if (fs.existsSync(oraclePath)) {
+      try { bundle = JSON.parse(fs.readFileSync(oraclePath, 'utf8')); } catch (_) {}
+    }
+
+    const attachedNames = [];
+    let pdfData = bundle ? bundle.vendor_pdf : null;
+    let deliveredVideo = bundle ? bundle.delivered_video : null;
+
+    const stageReplace = (srcPath, destPath, stem, extSet, keepExt) => {
+      if (path.resolve(srcPath) !== path.resolve(destPath)) {
+        const tmpPath = `${destPath}.tmp_${Date.now()}`;
+        try {
+          fs.copyFileSync(srcPath, tmpPath);
+          fs.renameSync(tmpPath, destPath);
+        } catch (err) {
+          try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (_) {}
+          throw err;
+        }
+      }
+      if (extSet) {
+        for (const oldExt of extSet) {
+          if (oldExt === keepExt) continue;
+          const oldP = path.join(folderPath, `${stem}${oldExt}`);
+          if (fs.existsSync(oldP)) { try { fs.unlinkSync(oldP); } catch (_) {} }
+        }
+      }
+    };
+
+    if (classified.pdf) {
       const destPdf = path.join(folderPath, 'vendor_report.pdf');
-      if (path.resolve(pdfPath) !== path.resolve(destPdf)) {
-        fs.copyFileSync(pdfPath, destPdf);
-      }
-      const parsed = pdfParser.parseVendorPdf(destPdf);
+      const parsedPdf = pdfParser.parseVendorPdf(classified.pdf, { harData });
+      stageReplace(classified.pdf, destPdf, null, null, null);
+      pdfData = { ...parsedPdf, file: 'vendor_report.pdf' };
+      attachedNames.push('vendor_report.pdf');
+    }
+    if (classified.livenessVideo) {
+      const ext = path.extname(classified.livenessVideo).toLowerCase() || '.webm';
+      const destVid = path.join(folderPath, `liveness_video${ext}`);
+      const analyzed = await bench.analyzeDeliveredVideoAsync(classified.livenessVideo, { baseline });
+      stageReplace(classified.livenessVideo, destVid, 'liveness_video', VIDEO_EXTS, ext);
+      deliveredVideo = { ...analyzed, file: path.basename(destVid) };
+      attachedNames.push(path.basename(destVid));
+    }
+    if (classified.portrait) {
+      const ext = path.extname(classified.portrait).toLowerCase() || '.jpg';
+      const destP = path.join(folderPath, `portrait${ext}`);
+      stageReplace(classified.portrait, destP, 'portrait', IMAGE_EXTS, ext);
+      attachedNames.push(path.basename(destP));
+    }
+    if (classified.selfiePhoto) {
+      const ext = path.extname(classified.selfiePhoto).toLowerCase() || '.jpg';
+      const destS = path.join(folderPath, `selfie_photo${ext}`);
+      stageReplace(classified.selfiePhoto, destS, 'selfie_photo', IMAGE_EXTS, ext);
+      attachedNames.push(path.basename(destS));
+    }
 
-      // Update oracle.json inside run folder
-      const oraclePath = path.join(folderPath, 'oracle.json');
-      let bundle = null;
-      if (fs.existsSync(oraclePath)) {
-        try { bundle = JSON.parse(fs.readFileSync(oraclePath, 'utf8')); } catch (_) {}
-      }
-      if (!bundle || !bundle.schema_version) {
-        const baseline = store.getBaseline();
-        const existing = await loadRunAnalysis(label);
-        bundle = buildOracleBundle({
-          label,
-          runFolder: folderName,
-          vp8Profile: manifest.vp8_profile || 'ingest',
-          deviceInfo: null,
-          metrics: existing.bench,
-          baseline,
-          harData: existing.har,
-          pdfData: parsed,
-        });
-      } else {
-        bundle.vendor_pdf = parsed;
-      }
-      fs.writeFileSync(oraclePath, JSON.stringify(bundle, null, 2), 'utf8');
+    const updatedPaths = store.getRunFilePaths(label);
+    const bundleFiles = {
+      liveness_video: updatedPaths.livenessVideoPath ? path.basename(updatedPaths.livenessVideoPath) : null,
+      portrait: updatedPaths.portraitPath ? path.basename(updatedPaths.portraitPath) : null,
+      selfie_photo: updatedPaths.selfiePhotoPath ? path.basename(updatedPaths.selfiePhotoPath) : null,
+      vendor_pdf: updatedPaths.pdfPath ? path.basename(updatedPaths.pdfPath) : null,
+    };
 
-      // Update manifest row with liveness verdict + 11-check pass count
-      const updatedRow = store.updateRow(label, {
-        liveness_status: parsed.liveness.status,
-        pdf_checks: parsed.summary.score_text,
-        run_folder: folderName,
+    if (!bundle || !bundle.schema_version) {
+      const existing = await loadRunAnalysis(label);
+      bundle = buildOracleBundle({
+        label,
+        runFolder: folderName,
+        vp8Profile: manifest.vp8_profile || 'ingest',
+        deviceInfo: existing.device || null,
+        metrics: existing.bench,
+        baseline,
+        harData,
+        pdfData,
+        deliveredVideo,
+        bundleFiles,
       });
+    } else {
+      bundle.schema_version = '1.3.0';
+      if (pdfData) bundle.vendor_pdf = pdfData;
+      if (deliveredVideo) bundle.delivered_video = deliveredVideo;
+      bundle.bundle_files = bundleFiles;
+    }
+    fs.writeFileSync(oraclePath, JSON.stringify(bundle, null, 2), 'utf8');
 
-      const cfg = loadSettings();
-      if (cfg.exportDir) store.mirrorToExportDir(cfg.exportDir, folderName);
+    const patch = { run_folder: folderName };
+    if (pdfData) {
+      patch.liveness_status = pdfData.liveness.status;
+      patch.pdf_checks = pdfData.summary.score_text;
+      patch.doc_expired_only = pdfData.is_document_expired ? 'yes' : 'no';
+    }
+    if (deliveredVideo) {
+      patch.vid_luma_std = deliveredVideo.luma_std.toFixed(3);
+      patch.vid_frame_diff = deliveredVideo.frame_diff_mean.toFixed(3);
+      patch.vid_near_dup_pct = `${deliveredVideo.near_dup_pct.toFixed(1)}%`;
+      patch.vid_near_dup_text = deliveredVideo.near_dup_text;
+      patch.vid_frames = String(deliveredVideo.frame_count);
+    }
+    const updatedRow = store.updateRow(label, patch);
 
-      const analysis = await loadRunAnalysis(label);
-      return { ok: true, pdf: parsed, row: updatedRow, runDir: folderPath, analysis };
+    const cfg = loadSettings();
+    if (cfg.exportDir) store.mirrorToExportDir(cfg.exportDir, folderName);
+
+    const analysis = await loadRunAnalysis(label);
+    return { ok: true, attached: attachedNames, pdf: pdfData, delivered_video: deliveredVideo, row: updatedRow, runDir: folderPath, analysis };
+  }
+
+  ipcMain.handle('studio:attachVendorPdf', async (_, { label, pdfPath } = {}) => {
+    try {
+      return await attachFilesToRun(label, [pdfPath]);
     } catch (e) {
       return { ok: false, error: e.message || 'Could not parse Vendor PDF.' };
     }
+  });
+
+  ipcMain.handle('studio:attachBundle', async (_, { label, filePaths } = {}) => {
+    try {
+      return await attachFilesToRun(label, Array.isArray(filePaths) ? filePaths : [filePaths]);
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not attach backend bundle.' };
+    }
+  });
+
+  ipcMain.handle('studio:getPassFailSummary', () => {
+    const baseline = store.getBaseline();
+    const rows = store.listRows();
+    const runItems = [];
+    const seenPdfTx = new Set();
+    const pdfAttemptRows = [];
+
+    for (const r of rows) {
+      if (r.verdict === 'control' || r.label === 'sensor_arm0') continue;
+      const paths = store.getRunFilePaths(r.label);
+      let oracleDoc = null;
+      if (paths.jsonPath && fs.existsSync(paths.jsonPath)) {
+        try { oracleDoc = JSON.parse(fs.readFileSync(paths.jsonPath, 'utf8')); } catch (_) {}
+      }
+      const dv = oracleDoc && oracleDoc.delivered_video ? oracleDoc.delivered_video : null;
+      const b2 = oracleDoc && oracleDoc.bench
+        ? ((oracleDoc.bench.post_vp8 && oracleDoc.bench.post_vp8.metrics && oracleDoc.bench.post_vp8.metrics.bench2) || oracleDoc.bench.bench2)
+        : null;
+      const pdf = oracleDoc && oracleDoc.vendor_pdf ? oracleDoc.vendor_pdf : null;
+
+      const numOrNull = (v) => {
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+        if (typeof v === 'string' && v && v !== '-') {
+          const n = Number(v.replace(/%$/, ''));
+          return Number.isFinite(n) ? n : null;
+        }
+        return null;
+      };
+
+      const lumaStd = numOrNull(dv && dv.luma_std) ?? numOrNull(b2 && b2.luma_std) ?? numOrNull(r.vid_luma_std);
+      const frameDiff = numOrNull(dv && dv.frame_diff_mean) ?? numOrNull(b2 && b2.frame_diff_mean) ?? numOrNull(r.vid_frame_diff);
+      const nearDupPct = numOrNull(dv && dv.near_dup_pct) ?? numOrNull(b2 && b2.near_dup_pct) ?? numOrNull(r.vid_near_dup_pct);
+      const nearDupText = (dv && dv.near_dup_text) || (b2 && b2.near_dup_text) || r.vid_near_dup_text || '-';
+      const frames = numOrNull(dv && dv.frame_count) ?? numOrNull(r.vid_frames) ?? numOrNull(oracleDoc && oracleDoc.bench && oracleDoc.bench.bench1 && oracleDoc.bench.bench1.frames);
+
+      const isDocExpired = Boolean(r.doc_expired_only === 'yes' || (pdf && pdf.is_document_expired));
+      const livenessStatus = (pdf && pdf.liveness && pdf.liveness.status !== 'UNKNOWN')
+        ? pdf.liveness.status
+        : (r.liveness_status && r.liveness_status !== '-' ? r.liveness_status : (r.verdict === 'PASS' ? 'PASS' : (r.verdict === 'FAIL' ? 'FAIL' : 'UNKNOWN')));
+
+      const isControl = r.verdict === 'control';
+      const outcome = isDocExpired
+        ? 'DOC_EXPIRED'
+        : (isControl
+          ? 'CONTROL'
+          : (livenessStatus === 'PASS'
+            ? 'PASS'
+            : (livenessStatus === 'FAIL'
+              ? 'FAIL'
+              : (r.verdict === 'PASS' ? 'PASS' : (r.verdict === 'FAIL' ? 'FAIL' : 'OTHER')))));
+
+      runItems.push({
+        label: r.label,
+        timestamp: r.timestamp,
+        build_ver: r.build_ver,
+        verdict: r.verdict,
+        outcome,
+        liveness_status: livenessStatus,
+        pdf_checks: (pdf && pdf.summary && pdf.summary.score_text) || r.pdf_checks || '-',
+        checks: (pdf && Array.isArray(pdf.checks)) ? pdf.checks : null,
+        is_document_expired: isDocExpired,
+        excluded_from_capture_stats: isDocExpired || isControl,
+        metric_source: dv ? 'delivered_video' : (b2 && typeof b2.luma_std === 'number' ? 'nv12_dump' : 'none'),
+        luma_std: lumaStd,
+        frame_diff_mean: frameDiff,
+        near_dup_pct: nearDupPct,
+        near_dup_text: nearDupText,
+        frames,
+        source_mode: r.source_mode || (oracleDoc && oracleDoc.device && oracleDoc.device.source_mode) || '-',
+        source_path: r.source_path || (oracleDoc && oracleDoc.device && oracleDoc.device.source_path) || r.clip_name || '-',
+        source_sha1: r.source_sha1 || (oracleDoc && oracleDoc.device && oracleDoc.device.source_sha1) || r.clip_sha8 || '-',
+        physics: `${r.phys_flicker || '-'}/${r.phys_aeawb || '-'}/${r.phys_vignette || '-'}/${r.phys_focus || '-'}/${r.phys_shutter || '-'}`,
+        notes: r.notes || '',
+        has_pdf: Boolean(pdf),
+        has_video: Boolean(dv),
+      });
+
+      if (pdf && Array.isArray(pdf.attempts)) {
+        const matchedIdx = typeof pdf.matched_attempt_index === 'number' ? pdf.matched_attempt_index : 0;
+        for (const att of pdf.attempts) {
+          const dedupKey = att.transaction_id ? `tx:${att.transaction_id.toLowerCase()}` : `${r.label}:${att.attempt_index}:${att.timestamp || ''}`;
+          if (seenPdfTx.has(dedupKey)) continue;
+          seenPdfTx.add(dedupKey);
+          pdfAttemptRows.push({
+            run_label: r.label,
+            attempt_index: att.attempt_index,
+            is_current: att.is_current,
+            is_run_primary: att.attempt_index === matchedIdx,
+            matches_session: att.matches_session,
+            match_reason: att.match_reason,
+            timestamp: att.timestamp || r.timestamp,
+            transaction_id: att.transaction_id || '-',
+            liveness_status: att.liveness ? att.liveness.status : 'UNKNOWN',
+            liveness_raw: att.liveness ? att.liveness.raw_status : '—',
+            score_text: att.summary ? att.summary.score_text : '-',
+            overall_verdict: att.overall_verdict,
+            is_document_expired: Boolean(att.is_document_expired),
+            excluded_from_capture_stats: Boolean(att.excluded_from_capture_stats),
+            checks: att.checks || [],
+          });
+        }
+      }
+    }
+
+    const eligibleRuns = runItems.filter((x) => !x.excluded_from_capture_stats && (x.outcome === 'PASS' || x.outcome === 'FAIL'));
+    const passRuns = eligibleRuns.filter((x) => x.outcome === 'PASS');
+    const failRuns = eligibleRuns.filter((x) => x.outcome === 'FAIL');
+    const excludedRuns = runItems.filter((x) => x.is_document_expired);
+
+    const avgOf = (arr, fn) => {
+      const vals = arr.map(fn).filter((v) => typeof v === 'number' && Number.isFinite(v));
+      if (!vals.length) return null;
+      return Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(3));
+    };
+
+    // Aggregate 11-check pass/fail rates across eligible runs (and eligible multi-attempt PDF rows)
+    const checkSources = eligibleRuns.filter((x) => Array.isArray(x.checks)).length > 0
+      ? eligibleRuns.filter((x) => Array.isArray(x.checks))
+      : pdfAttemptRows.filter((a) => !a.excluded_from_capture_stats && Array.isArray(a.checks));
+
+    const elevenChecks = pdfParser.CANONICAL_CHECKS.map((spec, idx) => {
+      let passN = 0, failN = 0, warnN = 0, knownN = 0;
+      for (const src of checkSources) {
+        const hit = src.checks.find((c) => c.id === spec.id);
+        if (!hit || hit.status === 'UNKNOWN' || hit.status === 'NA') continue;
+        knownN++;
+        if (hit.status === 'PASS') passN++;
+        else if (hit.status === 'FAIL') failN++;
+        else if (hit.status === 'WARN') warnN++;
+      }
+      return {
+        index: idx + 1,
+        id: spec.id,
+        canonical_name: spec.canonical_name,
+        is_primary: spec.is_primary,
+        pass_count: passN,
+        fail_count: failN,
+        warn_count: warnN,
+        known_count: knownN,
+        pass_rate: knownN > 0 ? Number((passN / knownN).toFixed(3)) : null,
+      };
+    });
+
+    const sensorRef = bench.resolveSensorRef(baseline);
+
+    // Count historical "Other attempts" excluded for Document Expired without double-counting the run's own primary attempt
+    const excludedRunLabels = new Set(excludedRuns.map((x) => x.label));
+    const excludedOtherAttempts = pdfAttemptRows.filter(
+      (a) => a.excluded_from_capture_stats && !(a.is_run_primary && excludedRunLabels.has(a.run_label))
+    ).length;
+    const eligibleAttempts = pdfAttemptRows.filter((a) => !a.excluded_from_capture_stats);
+
+    return {
+      anchors: {
+        sensor: sensorRef,
+        passed_vp8: bench.STREAM_ANCHORS.passed_vp8,
+        flagged_vp8: bench.STREAM_ANCHORS.flagged_vp8,
+      },
+      stats: {
+        eligible_runs: eligibleRuns.length,
+        pass_runs: passRuns.length,
+        fail_runs: failRuns.length,
+        excluded_doc_expired_runs: excludedRuns.length,
+        excluded_doc_expired_attempts: excludedOtherAttempts,
+        eligible_pdf_attempts: eligibleAttempts.length,
+        pass_rate: eligibleRuns.length > 0 ? Number((passRuns.length / eligibleRuns.length).toFixed(4)) : null,
+      },
+      aggregates: {
+        pass: {
+          luma_std: avgOf(passRuns, (x) => x.luma_std),
+          frame_diff_mean: avgOf(passRuns, (x) => x.frame_diff_mean),
+          near_dup_pct: avgOf(passRuns, (x) => x.near_dup_pct),
+          count: passRuns.filter((x) => x.luma_std !== null).length,
+        },
+        fail: {
+          luma_std: avgOf(failRuns, (x) => x.luma_std),
+          frame_diff_mean: avgOf(failRuns, (x) => x.frame_diff_mean),
+          near_dup_pct: avgOf(failRuns, (x) => x.near_dup_pct),
+          count: failRuns.filter((x) => x.luma_std !== null).length,
+        },
+      },
+      eleven_checks: elevenChecks,
+      runs: runItems,
+      pdf_attempts: pdfAttemptRows,
+    };
   });
 
   ipcMain.handle('studio:reanalyzeProfile', async (_, { label, profile } = {}) => {
@@ -815,7 +1328,7 @@ app.whenReady().then(async () => {
       const harData = paths.harPath && fs.existsSync(paths.harPath) ? har.analyzeHarFile(paths.harPath) : null;
       const pdfData = existingBundle && existingBundle.vendor_pdf
         ? existingBundle.vendor_pdf
-        : (paths.pdfPath && fs.existsSync(paths.pdfPath) ? pdfParser.parseVendorPdf(paths.pdfPath) : null);
+        : (paths.pdfPath && fs.existsSync(paths.pdfPath) ? pdfParser.parseVendorPdf(paths.pdfPath, { harData }) : null);
 
       const bundle = buildOracleBundle({
         label,
@@ -826,6 +1339,8 @@ app.whenReady().then(async () => {
         baseline,
         harData,
         pdfData,
+        deliveredVideo: existingBundle ? existingBundle.delivered_video : null,
+        bundleFiles: existingBundle ? existingBundle.bundle_files : null,
       });
       fs.writeFileSync(oraclePath, JSON.stringify(bundle, null, 2), 'utf8');
 
@@ -896,6 +1411,15 @@ app.whenReady().then(async () => {
           label: path.basename(filePath),
         };
       }
+      if (VIDEO_EXTS.has(ext)) {
+        const dv = await bench.analyzeDeliveredVideoAsync(filePath, { baseline });
+        return {
+          ok: true,
+          kind: 'video',
+          delivered_video: dv,
+          label: path.basename(filePath),
+        };
+      }
       if (ext === '.bin') {
         const cfg = loadSettings();
         const b = await bench.benchDumpFileAsync(filePath, {
@@ -915,12 +1439,14 @@ app.whenReady().then(async () => {
         const rawObj = JSON.parse(fs.readFileSync(filePath, 'utf8'));
         const b = rawObj && rawObj.schema_version && rawObj.bench ? rawObj.bench : rawObj;
         const pdf = rawObj && rawObj.schema_version && rawObj.vendor_pdf ? rawObj.vendor_pdf : null;
+        const dv = rawObj && rawObj.schema_version && rawObj.delivered_video ? rawObj.delivered_video : null;
         return {
           ok: true,
           kind: 'json',
           bench: b && b.bench1 ? b : null,
           comparison: b && b.bench1 ? buildComparison(b, baseline) : null,
           oracle: b && b.bench1 ? bench.evaluateOracleVerdict(b, baseline) : null,
+          delivered_video: dv,
           pdf,
           label: (rawObj && rawObj.label) || path.basename(filePath),
         };
@@ -928,7 +1454,7 @@ app.whenReady().then(async () => {
     } catch (e) {
       return { ok: false, error: e.message || 'Could not parse file.' };
     }
-    return { ok: false, error: 'Unsupported file type. Drop a .bin, .har, .pdf, or .json file.' };
+    return { ok: false, error: 'Unsupported file type. Drop a .bin, .har, .pdf, .webm/.mp4/.mov/.mkv, or .json file.' };
   });
 
   // Auto-updater IPC

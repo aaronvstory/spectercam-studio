@@ -2,7 +2,12 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync, spawn } = require('child_process');
+const { spawnSync, spawn, execFile } = require('child_process');
+
+const NEAR_DUP_MAD_THRESH = 0.25;
+const MAX_VIDEO_BYTES = 512 * 1024 * 1024;
+const MAX_VIDEO_PIXELS = 3840 * 2160;
+const MAX_VIDEO_FRAMES = 18000;
 
 let ffmpegStaticPath = null;
 try {
@@ -460,9 +465,16 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
     b1.match_baseline = (b1.fourcc === bb.fourcc && b1.prim === bb.prim && b1.xfer === bb.xfer && b1.mtx === bb.mtx);
   }
 
-  // Bench 2: Cadence + periodic-hold detection (24->30 sample-and-hold even under grain)
-  const dPts = [], dEmit = [], adjMads = [], smoothMads = [];
+  // Bench 2: Cadence + periodic-hold detection (24->30 sample-and-hold even under grain) + 3-metric readout
+  const dPts = [], dEmit = [], adjMads = [], smoothMads = [], frameLumaMeans = [];
   let zeroDups = 0;
+  let nearDups = 0;
+  {
+    const y0 = frames[0].y;
+    let s0 = 0;
+    for (let p = 0; p < y0.length; p++) s0 += y0[p];
+    frameLumaMeans.push(y0.length ? (s0 / y0.length) : 0);
+  }
   let prevBlk = blockMean4x4(frames[0].y, W, H);
   for (let i = 1; i < frames.length; i++) {
     if (frames[i].pts_ns > 0 && frames[i - 1].pts_ns > 0) {
@@ -473,10 +485,16 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
     }
     const y1 = frames[i - 1].y, y2 = frames[i].y;
     let sumAbs = 0;
-    for (let p = 0; p < y1.length; p++) sumAbs += Math.abs(y2[p] - y1[p]);
+    let sumY = 0;
+    for (let p = 0; p < y1.length; p++) {
+      sumAbs += Math.abs(y2[p] - y1[p]);
+      sumY += y2[p];
+    }
+    frameLumaMeans.push(y2.length ? (sumY / y2.length) : 0);
     const mad = sumAbs / y1.length;
     adjMads.push(mad);
     if (mad === 0.0) zeroDups++;
+    if (mad < NEAR_DUP_MAD_THRESH) nearDups++;
 
     const curBlk = blockMean4x4(y2, W, H);
     if (prevBlk && curBlk && prevBlk.length === curBlk.length) {
@@ -489,8 +507,11 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
     prevBlk = curBlk;
   }
   const medMad = adjMads.length ? median(adjMads) : 0;
+  const meanMad = adjMads.length ? mean(adjMads) : 0;
   const maxMad = adjMads.length ? Math.max(...adjMads) : 0;
   const maxRatio = medMad > 1e-6 ? (maxMad / medMad) : 0;
+  const lumaStd = frameLumaMeans.length > 1 ? stddev(frameLumaMeans) : 0;
+  const nearDupPct = frames.length > 0 ? Number(((nearDups / frames.length) * 100).toFixed(2)) : 0;
   const dPtsMean = mean(dPts);
   const dPtsStd = stddev(dPts, dPtsMean);
   const effFps = dPtsMean > 0 ? (1000 / dPtsMean) : 30;
@@ -501,6 +522,12 @@ function analyzeFrames(rawFrames, baseline = null, targetSize = null) {
     d_pts_p95_ms: percentile(dPts, 95),
     d_emit_mean_ms: mean(dEmit),
     zero_diff_frames: zeroDups,
+    luma_std: Number(lumaStd.toFixed(4)),
+    frame_diff_mean: Number(meanMad.toFixed(4)),
+    near_dup_count: nearDups,
+    near_dup_total: frames.length,
+    near_dup_pct: nearDupPct,
+    near_dup_text: `${nearDups}/${frames.length} (${nearDupPct.toFixed(1)}%)`,
     adj_mad_median: medMad,
     adj_mad_max_ratio: maxRatio,
     mad_6hz_db: hold.mad_6hz_db,
@@ -1202,8 +1229,259 @@ function evaluateOracleVerdict(benchData, baseline) {
   return { tone, headline, summary, passCount, warnCount, failCount, checks, ratios };
 }
 
+// Observed VP8 480x640@30 delivered-stream benchmarks + sensor baseline reference
+const STREAM_ANCHORS = {
+  sensor: {
+    label: 'Sensor Ref',
+    luma_std: 1.375,
+    frame_diff_mean: 1.658,
+    near_dup_pct: 0.0,
+    source: 'real camera baseline',
+  },
+  passed_vp8: {
+    label: 'Passed VP8 Benchmark (292f)',
+    luma_std: 1.375,
+    frame_diff_mean: 1.833,
+    near_dup_count: 3,
+    near_dup_total: 292,
+    near_dup_pct: 1.03,
+    near_dup_text: '3/292 (1.0%)',
+  },
+  flagged_vp8: {
+    label: 'Flagged VP8 Benchmark (155f)',
+    luma_std: 0.148,
+    frame_diff_mean: 0.528,
+    near_dup_count: 13,
+    near_dup_total: 155,
+    near_dup_pct: 8.39,
+    near_dup_text: '13/155 (8.4%)',
+  },
+};
+
+function resolveSensorRef(baseline) {
+  const b2 = baseline && baseline.bench2 ? baseline.bench2 : null;
+  return {
+    luma_std: (b2 && typeof b2.luma_std === 'number' && b2.luma_std > 0)
+      ? Number(b2.luma_std.toFixed(3))
+      : STREAM_ANCHORS.sensor.luma_std,
+    frame_diff_mean: (b2 && typeof b2.frame_diff_mean === 'number' && b2.frame_diff_mean > 0)
+      ? Number(b2.frame_diff_mean.toFixed(3))
+      : ((b2 && typeof b2.adj_mad_median === 'number' && b2.adj_mad_median > 0)
+        ? Number(b2.adj_mad_median.toFixed(3))
+        : STREAM_ANCHORS.sensor.frame_diff_mean),
+    near_dup_pct: (b2 && typeof b2.near_dup_pct === 'number')
+      ? Number(b2.near_dup_pct.toFixed(2))
+      : STREAM_ANCHORS.sensor.near_dup_pct,
+  };
+}
+
+function parseFfmpegProbeText(stderrText) {
+  const s = String(stderrText || '');
+  let width = 0, height = 0, fps = 0, codec = 'unknown', durationS = 0, bitrateKbps = 0;
+  const vLine = s.match(/Stream\s+#\d+:\d+[^:]*:\s*Video:\s*([^\r\n]+)/i);
+  if (vLine) {
+    const line = vLine[1];
+    const cm = /^([A-Za-z0-9_-]+)/.exec(line.trim());
+    if (cm) codec = cm[1].toLowerCase();
+    const dm = /\b(\d{2,5})x(\d{2,5})\b/.exec(line);
+    if (dm) { width = Number(dm[1]); height = Number(dm[2]); }
+    const fm = /([0-9]+(?:\.[0-9]+)?)\s*(?:fps|tbr)\b/i.exec(line);
+    if (fm) fps = Number(fm[1]);
+  }
+  const durM = /Duration:\s*(\d+):(\d+):([0-9.]+)/.exec(s);
+  if (durM) {
+    durationS = Number(durM[1]) * 3600 + Number(durM[2]) * 60 + Number(durM[3]);
+  }
+  const brM = /bitrate:\s*(\d+)\s*kb\/s/i.exec(s);
+  if (brM) bitrateKbps = Number(brM[1]);
+  return { width, height, fps, codec, durationS, bitrateKbps };
+}
+
+function summarizeDeliveredStream(frameMeans, frameDiffs, meta = {}, baseline = null) {
+  const n = frameMeans.length;
+  const lumaMean = n ? mean(frameMeans) : 0;
+  const lumaStd = n > 1 ? stddev(frameMeans, lumaMean) : 0;
+  const diffMean = frameDiffs.length ? mean(frameDiffs) : 0;
+  const diffMed = frameDiffs.length ? median(frameDiffs) : 0;
+  let nearDupCount = 0;
+  let zeroDupCount = 0;
+  let holdDupRel = 0;
+  for (let i = 0; i < frameDiffs.length; i++) {
+    const d = frameDiffs[i];
+    if (d === 0) zeroDupCount++;
+    if (d < NEAR_DUP_MAD_THRESH) nearDupCount++;
+    if (diffMed > 1e-4 && d < 0.25 * diffMed) holdDupRel++;
+  }
+  const nearDupPct = n > 0 ? Number(((nearDupCount / n) * 100).toFixed(2)) : 0;
+  const sensorRef = resolveSensorRef(baseline);
+
+  return {
+    file: meta.file || 'liveness_video',
+    analyzed_at: new Date().toISOString(),
+    width: meta.width || 0,
+    height: meta.height || 0,
+    fps: meta.fps ? Number(meta.fps.toFixed(2)) : 0,
+    codec: meta.codec || 'unknown',
+    duration_s: meta.durationS ? Number(meta.durationS.toFixed(2)) : (meta.fps > 0 && n > 0 ? Number((n / meta.fps).toFixed(2)) : 0),
+    bitrate_kbps: meta.bitrateKbps || 0,
+    frame_count: n,
+    luma_mean: Number(lumaMean.toFixed(3)),
+    luma_std: Number(lumaStd.toFixed(3)),
+    frame_diff_mean: Number(diffMean.toFixed(3)),
+    frame_diff_median: Number(diffMed.toFixed(3)),
+    near_dup_count: nearDupCount,
+    near_dup_total: n,
+    near_dup_pct: nearDupPct,
+    near_dup_text: `${nearDupCount}/${n} (${nearDupPct.toFixed(1)}%)`,
+    near_dup_thresh: NEAR_DUP_MAD_THRESH,
+    zero_dup_count: zeroDupCount,
+    hold_dup_rel: holdDupRel,
+    sensor_ref: sensorRef,
+    vs_sensor: {
+      luma_std_ratio: sensorRef.luma_std > 1e-6 ? Number((lumaStd / sensorRef.luma_std).toFixed(2)) : null,
+      frame_diff_ratio: sensorRef.frame_diff_mean > 1e-6 ? Number((diffMean / sensorRef.frame_diff_mean).toFixed(2)) : null,
+      near_dup_delta_pct: Number((nearDupPct - sensorRef.near_dup_pct).toFixed(2)),
+    },
+  };
+}
+
+function analyzeDeliveredVideoAsync(videoPath, { baseline = null, timeoutMs = 60000 } = {}) {
+  return new Promise((resolve, reject) => {
+    if (!videoPath || !fs.existsSync(videoPath)) {
+      return reject(new Error('Delivered video file not found.'));
+    }
+    let st;
+    try {
+      st = fs.statSync(videoPath);
+    } catch (e) {
+      return reject(new Error(`Could not stat delivered video: ${e.message}`));
+    }
+    if (!st.isFile() || st.size === 0) {
+      return reject(new Error('Delivered video file is empty or invalid.'));
+    }
+    if (st.size > MAX_VIDEO_BYTES) {
+      return reject(new Error('Delivered video exceeds 512 MB analysis limit.'));
+    }
+
+    const ffmpeg = getFfmpegPath();
+    // Step 1: non-blocking metadata probe via ffmpeg -i stderr
+    execFile(ffmpeg, ['-hide_banner', '-i', videoPath], {
+      encoding: 'utf8',
+      timeout: 15000,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+    }, (probeErr, _stdout, probeStderr) => {
+      // Note: ffmpeg -i without output exits non-zero even on valid files; only reject spawn/timeout errors
+      if (probeErr && (probeErr.code === 'ENOENT' || probeErr.killed || probeErr.signal === 'SIGTERM')) {
+        const msg = probeErr.code === 'ENOENT'
+          ? 'ffmpeg binary not found.'
+          : (probeErr.killed ? 'ffmpeg metadata probe timed out.' : probeErr.message);
+        return reject(new Error(msg));
+      }
+      const meta = parseFfmpegProbeText(probeStderr || '');
+      if (!meta.width || !meta.height) {
+        return reject(new Error('Could not read video dimensions from delivered video.'));
+      }
+      const frameBytes = meta.width * meta.height;
+      if (frameBytes > MAX_VIDEO_PIXELS) {
+        return reject(new Error(`Video dimensions ${meta.width}x${meta.height} exceed analysis limit.`));
+      }
+
+      const frameMeans = [];
+      const frameDiffs = [];
+      const prevFrame = Buffer.allocUnsafe(frameBytes);
+      let hasPrev = false;
+      let carry = Buffer.alloc(0);
+      let stderrBuf = '';
+      let settled = false;
+      let timedOut = false;
+
+      // Step 2: stream 8-bit luma frames in constant O(W*H) memory
+      const proc = spawn(ffmpeg, [
+        '-hide_banner', '-v', 'error',
+        '-i', videoPath,
+        '-vsync', '0',
+        '-f', 'rawvideo',
+        '-pix_fmt', 'gray',
+        'pipe:1',
+      ], { windowsHide: true });
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try { proc.kill('SIGKILL'); } catch (_) {}
+      }, timeoutMs);
+
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve(val);
+      };
+
+      const consumeFrame = (buf) => {
+        if (frameMeans.length >= MAX_VIDEO_FRAMES) {
+          try { proc.kill('SIGKILL'); } catch (_) {}
+          return;
+        }
+        let sumY = 0;
+        if (hasPrev) {
+          let sumAbs = 0;
+          for (let i = 0; i < frameBytes; i++) {
+            const v = buf[i];
+            sumY += v;
+            sumAbs += Math.abs(v - prevFrame[i]);
+          }
+          frameDiffs.push(sumAbs / frameBytes);
+        } else {
+          for (let i = 0; i < frameBytes; i++) sumY += buf[i];
+        }
+        frameMeans.push(sumY / frameBytes);
+        buf.copy(prevFrame, 0, 0, frameBytes);
+        hasPrev = true;
+      };
+
+      proc.stdout.on('data', (chunk) => {
+        if (settled) return;
+        const data = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+        let off = 0;
+        while (off + frameBytes <= data.length) {
+          consumeFrame(data.subarray(off, off + frameBytes));
+          off += frameBytes;
+          if (frameMeans.length >= MAX_VIDEO_FRAMES) break;
+        }
+        carry = off < data.length ? Buffer.from(data.subarray(off)) : Buffer.alloc(0);
+      });
+
+      proc.stderr.on('data', (d) => {
+        if (stderrBuf.length < 2048) stderrBuf += d.toString('utf8');
+      });
+
+      proc.on('error', (err) => finish(new Error(`ffmpeg decode error: ${err.message}`)));
+      proc.on('close', (code) => {
+        if (timedOut) {
+          return finish(new Error(`ffmpeg decode timed out after ${Math.round(timeoutMs / 1000)}s.`));
+        }
+        if (code !== 0 && frameMeans.length === 0) {
+          return finish(new Error(`ffmpeg exited ${code}: ${stderrBuf.trim() || 'decode failed'}`));
+        }
+        if (frameMeans.length === 0) {
+          return finish(new Error('No decodable video frames found in file.'));
+        }
+        finish(null, summarizeDeliveredStream(frameMeans, frameDiffs, {
+          ...meta,
+          file: path.basename(videoPath),
+        }, baseline));
+      });
+    });
+  });
+}
+
 module.exports = {
   VP8_PROFILES,
+  STREAM_ANCHORS,
+  NEAR_DUP_MAD_THRESH,
+  resolveSensorRef,
   resolveVp8Profile,
   computePeriodicHoldMetrics,
   computeMetricRatios,
@@ -1214,5 +1492,8 @@ module.exports = {
   benchDumpFile,
   benchDumpFileAsync,
   evaluateOracleVerdict,
+  summarizeDeliveredStream,
+  analyzeDeliveredVideoAsync,
+  parseFfmpegProbeText,
   getFfmpegPath,
 };
