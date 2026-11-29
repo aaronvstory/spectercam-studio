@@ -122,10 +122,31 @@ try {
   assert.ok(fs.readFileSync(store.mdPath, 'utf8').includes('run01_test'));
   console.log('PASS store (CSV escaping + Markdown export + baseline seeding)');
 
-  // 4. Pure-JS Mach-O parser smoke test (fallback on non-Mach-O buffer)
+  // 4. Pure-JS Mach-O parser + SSH/SCP target & arg-builder helpers
   const sha = device.machoTextSha256(Buffer.from('spectercam-studio-test'));
   assert.strictEqual(sha.length, 64);
-  console.log('PASS device (pure-JS Mach-O SHA-256 fallback)');
+  assert.deepStrictEqual(device.parseTarget('192.168.1.100'), { user: 'root', host: '192.168.1.100', port: null, error: null });
+  assert.deepStrictEqual(device.parseTarget('127.0.0.1:2222'), { user: 'root', host: '127.0.0.1', port: '2222', error: null });
+  assert.deepStrictEqual(device.parseTarget('mobile@127.0.0.1:2222'), { user: 'mobile', host: '127.0.0.1', port: '2222', error: null });
+  assert.deepStrictEqual(device.parseTarget('[::1]:2222'), { user: 'root', host: '::1', port: '2222', error: null });
+  assert.deepStrictEqual(device.parseTarget('::1'), { user: 'root', host: '::1', port: null, error: null });
+  assert.ok(device.parseTarget('127.0.0.1:0').error, 'port 0 must fail');
+  assert.ok(device.parseTarget('127.0.0.1:99999').error, 'port > 65535 must fail');
+  assert.ok(device.parseTarget('127.0.0.1:abc').error, 'non-numeric port must fail');
+  assert.ok(device.parseTarget('').error, 'empty target must fail');
+
+  const sshBuilt = device.buildSshArgs('root@127.0.0.1:2222', '', 'echo ok');
+  assert.strictEqual(sshBuilt.error, null);
+  assert.ok(sshBuilt.args.includes('-p') && sshBuilt.args.includes('2222'));
+  assert.ok(sshBuilt.args.includes('root@127.0.0.1'));
+
+  const scpBuilt = device.buildScpArgs('[::1]:2222', '', '/var/jb/tmp/a', 'a');
+  assert.strictEqual(scpBuilt.error, null);
+  assert.ok(scpBuilt.args.includes('-P') && scpBuilt.args.includes('2222'));
+  assert.ok(scpBuilt.args.includes('root@[::1]:/var/jb/tmp/a'));
+
+  assert.strictEqual(device.expandHome('~/.ssh/id_ed25519'), path.join(os.homedir(), '.ssh/id_ed25519'));
+  console.log('PASS device (pure-JS Mach-O SHA-256 + SSH/SCP target parsing & arg builders)');
 
   console.log('ALL STUDIO TESTS PASSED');
 } finally {

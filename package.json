@@ -49,13 +49,18 @@
       "target": [
         { "target": "nsis", "arch": ["x64"] },
         { "target": "portable", "arch": ["x64"] }
-      ],
-      "artifactName": "SpecterCam-Studio-${version}-win-${arch}-${target}.${ext}"
+      ]
     },
     "nsis": {
+      "artifactName": "SpecterCam-Studio-${version}-win-${arch}-nsis.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "portable": {
+      "artifactName": "SpecterCam-Studio-${version}-win-${arch}-portable.${ext}",
+      "unpackDirName": "SpecterCam-Studio-Runtime"
     }
   }
 }

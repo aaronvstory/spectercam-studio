@@ -601,13 +601,14 @@ function vp8Roundtrip(rawFrames, { bitrate = '1000k', fps = 0, targetSize = null
       '-c:v', 'libvpx', '-b:v', bitrate, '-minrate', bitrate, '-maxrate', bitrate,
       '-deadline', 'good', '-cpu-used', '4', '-threads', '1', '-g', '30', '-lag-in-frames', '0',
       '-error-resilient', '1', '-pix_fmt', 'yuv420p', webm,
-    ], { input: rawIn, maxBuffer: 128 * 1024 * 1024 });
+    ], { input: rawIn, maxBuffer: 128 * 1024 * 1024, windowsHide: true });
     if (enc.error) return { frames: [], error: `ffmpeg unavailable: ${enc.error.message}` };
     if (enc.status !== 0) return { frames: [], error: `VP8 encode failed: ${(enc.stderr || '').toString().trim()}` };
 
     const dec = spawnSync(ff, [
       '-v', 'error', '-i', webm, '-f', 'rawvideo', '-pix_fmt', 'nv12', '-',
-    ], { maxBuffer: 128 * 1024 * 1024 });
+    ], { maxBuffer: 128 * 1024 * 1024, windowsHide: true });
+    if (dec.error) return { frames: [], error: `ffmpeg unavailable: ${dec.error.message}` };
     if (dec.status !== 0) return { frames: [], error: `VP8 decode failed: ${(dec.stderr || '').toString().trim()}` };
 
     const out = dec.stdout;
