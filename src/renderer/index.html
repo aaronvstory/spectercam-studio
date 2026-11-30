@@ -14,7 +14,7 @@
     <div class="brand">
       <span class="brand-mark" data-icon="aperture" data-size="15"></span>
       <span class="brand-name">SpecterCam Studio</span>
-      <span class="brand-ver num" id="top_ver">v1.5.0</span>
+      <span class="brand-ver num" id="top_ver">v1.6.0</span>
     </div>
 
     <!-- Live Proxy Indicator Chip -->
@@ -103,7 +103,7 @@
 
       <div class="updater-box" id="updater_box">
         <div class="updater-row">
-          <span class="updater-ver num" id="side_ver">v1.5.0</span>
+          <span class="updater-ver num" id="side_ver">v1.6.0</span>
           <button class="link-btn" id="btn_check_update" type="button">Check for Updates</button>
         </div>
         <div class="updater-msg" id="updater_msg" hidden></div>
@@ -298,6 +298,14 @@
                 </div>
               </div>
               <div class="field">
+                <label class="field-lbl" for="f_ineligible_reason">Capture Eligibility</label>
+                <select class="inp sel sel-sm" id="f_ineligible_reason" title="Mark browser/callback or expired-doc runs as ineligible so capture stats stay clean">
+                  <option value="">Eligible (count in stats)</option>
+                  <option value="callback_access_denied">Excluded · Callback / Access Denied</option>
+                  <option value="document_expired">Excluded · Document Expired</option>
+                </select>
+              </div>
+              <div class="field">
                 <span class="field-lbl">Detect Mask</span>
                 <div class="seg-group" id="pick_mask">
                   <button class="seg-btn" type="button" data-v="yes">Yes</button>
@@ -397,7 +405,7 @@
         <div class="page-actions">
           <label class="pf-toggle-lbl">
             <input type="checkbox" id="pf_show_excluded">
-            <span>Show Document Expired</span>
+            <span>Show Excluded Runs</span>
           </label>
           <button class="btn btn-sm" id="btn_pf_refresh" type="button">
             <span data-icon="refresh" data-size="13"></span>
@@ -508,10 +516,14 @@
       <div class="page-head">
         <div>
           <h1>Study &amp; Calibration</h1>
-          <p class="page-sub">Run controlled N-session arms with 95% Wilson pass-rate intervals, 11-check breakdown per arm, and delivered-stream calibration of the physics lookup table.</p>
+          <p class="page-sub">Define named arms (<code>label</code>, <code>clip</code>, <code>physics[5]</code>, <code>grain</code>), run N-session loops with 95% Wilson intervals and 11-check breakdowns, and export <code>.md</code> + <code>.json</code> summaries.</p>
         </div>
         <div class="page-actions">
           <select class="inp sel sel-sm" id="study_selector" title="Select study"></select>
+          <button class="btn btn-sm" id="btn_study_export" type="button" title="Export study summary to .md and .json in runs/studies/">
+            <span data-icon="download" data-size="13"></span>
+            <span>Export (.md + .json)</span>
+          </button>
           <button class="btn btn-sm" id="btn_study_new_toggle" type="button">
             <span data-icon="plusCircle" data-size="13"></span>
             <span>New Study</span>
@@ -523,26 +535,53 @@
         </div>
       </div>
 
-      <!-- Inline New Study Creator -->
+      <!-- Inline Named-Arm Study Builder -->
       <div class="panel study-new-panel" id="study_new_panel" hidden>
         <div class="panel-head">
           <div>
-            <h2>Create Controlled Study</h2>
-            <p class="panel-sub">Seeds a 2×2 study (clip band below / in-band × physics off / on) with your chosen runs per cell.</p>
+            <h2>Create Study (Named Arms)</h2>
+            <p class="panel-sub">Define any study as a list of named arms with <code>label</code>, <code>clip</code>, <code>physics[5]</code> (0–3), and <code>grain</code> (0=Off, 1=Bal, 2=Light, 3=Strong).</p>
+          </div>
+          <div class="page-actions">
+            <button class="btn btn-compact" id="btn_tpl_2x2" type="button">Template: 2×2</button>
+            <button class="btn btn-compact" id="btn_tpl_ablation" type="button">Template: 5-Arm Ablation (L2)</button>
+            <button class="btn btn-compact" id="btn_tpl_custom" type="button">Template: Content Compare</button>
           </div>
         </div>
         <div class="study-new-form">
           <div class="field">
             <label class="field-lbl" for="study_new_name">Study Name</label>
-            <input class="inp" type="text" id="study_new_name" placeholder="e.g. 2x2 Follow-Up (Calibrated)">
+            <input class="inp" type="text" id="study_new_name" placeholder="e.g. 5-Arm Physics Ablation (L2)">
           </div>
-          <div class="field" style="max-width:140px">
-            <label class="field-lbl" for="study_new_n">Runs per Cell (N)</label>
-            <input class="inp num" type="number" id="study_new_n" min="1" max="50" value="3">
+          <div class="field" style="flex:1.4">
+            <label class="field-lbl" for="study_new_desc">Description (Optional)</label>
+            <input class="inp" type="text" id="study_new_desc" placeholder="e.g. Isolate each physics toggle at Level 2 on the same clip">
           </div>
-          <div class="study-new-actions">
-            <button class="btn btn-sm btn-primary" id="btn_study_create_confirm" type="button">Create 2×2 Study</button>
-            <button class="btn btn-sm" id="btn_study_create_cancel" type="button">Cancel</button>
+        </div>
+        <div class="arm-builder-wrap">
+          <table class="data-table compact arm-builder-table">
+            <thead>
+              <tr>
+                <th>Arm Label</th>
+                <th>Clip</th>
+                <th style="width:56px">N</th>
+                <th style="width:46px" title="Flicker (0-3)">Fl</th>
+                <th style="width:46px" title="AE/AWB (0-3)">AE</th>
+                <th style="width:46px" title="Vignette (0-3)">Vi</th>
+                <th style="width:46px" title="Focus (0-3)">Fo</th>
+                <th style="width:46px" title="Shutter (0-3)">Sh</th>
+                <th style="width:104px">Grain</th>
+                <th style="width:32px"></th>
+              </tr>
+            </thead>
+            <tbody id="study_builder_rows"></tbody>
+          </table>
+          <div class="arm-builder-foot">
+            <button class="btn btn-compact" id="btn_builder_add_row" type="button">+ Add Named Arm</button>
+            <div class="study-new-actions">
+              <button class="btn btn-sm" id="btn_study_create_cancel" type="button">Cancel</button>
+              <button class="btn btn-sm btn-primary" id="btn_study_create_confirm" type="button">Create Study</button>
+            </div>
           </div>
         </div>
       </div>
@@ -550,12 +589,12 @@
       <!-- Study Progress & Wilson CI KPI Bar -->
       <div class="study-kpi-bar" id="study_kpi_bar"></div>
 
-      <!-- Study Arms Matrix (2x2 or custom grid) -->
+      <!-- Study Arms Matrix / Named Arms Grid -->
       <div class="panel pf-panel">
         <div class="panel-head">
           <div>
             <h2 id="study_arms_title">2×2 Matrix: Clip Band × Physics</h2>
-            <p class="panel-sub" id="study_arms_sub">Each cell tracks eligible sessions against N, pass rate with 95% Wilson interval, and delivered stream means. Document Expired runs are excluded from capture stats.</p>
+            <p class="panel-sub" id="study_arms_sub">Each arm tracks eligible sessions against N, pass rate with 95% Wilson interval, and delivered stream means. Document Expired and Callback / Access Denied runs are excluded.</p>
           </div>
           <div class="study-assign-inline" id="study_assign_wrap"></div>
         </div>

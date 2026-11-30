@@ -5,6 +5,7 @@ const path = require('path');
 
 // Initial bench prior measured from nv12_physics.h host unit tests (pre-VP8 native NV12).
 // Replaced/refit against delivered-stream luma_std after the first study completes.
+const MIN_ARM_SAMPLES_FOR_FIT = 6;
 const DEFAULT_BENCH_CAL = Object.freeze({
   version: 1,
   source: 'bench_nv12_physics',
@@ -153,6 +154,14 @@ function evaluateCalibration(samples, cal = null) {
   const anyActiveArmLarge = perArm.some((a) =>
     a.large_error && activePhysicsSamples.some((r) => r.arm_id === a.arm_id)
   );
+  // Count ONLY active-physics samples per arm so Physics-OFF rows never inflate the >=6/arm guardrail
+  const activeCountByArm = new Map();
+  for (const r of activePhysicsSamples) {
+    activeCountByArm.set(r.arm_id, (activeCountByArm.get(r.arm_id) || 0) + 1);
+  }
+  const activeArmCounts = [...activeCountByArm.values()];
+  const minActiveArmN = activeArmCounts.length > 0 ? Math.min(...activeArmCounts) : 0;
+  const sufficientForPrimaryFit = Boolean(activeArmCounts.length > 0 && minActiveArmN >= MIN_ARM_SAMPLES_FOR_FIT);
   const refitRecommended = Boolean(
     activePhysicsSamples.length >= 2 &&
     (anyActiveArmLarge || (overallMae !== null && overallMae >= 0.40) || (overallRelPct !== null && overallRelPct >= 25.0))
@@ -162,6 +171,10 @@ function evaluateCalibration(samples, cal = null) {
     calibration: c,
     total_samples: n,
     active_physics_samples: activePhysicsSamples.length,
+    min_active_arm_n: minActiveArmN,
+    min_samples_per_arm_required: MIN_ARM_SAMPLES_FOR_FIT,
+    sufficient_for_primary_fit: sufficientForPrimaryFit,
+    small_sample_hint: !sufficientForPrimaryFit,
     overall_mae: overallMae,
     overall_signed_error: overallSigned,
     overall_rel_error_pct: overallRelPct,

@@ -12,7 +12,7 @@ const CSV_FIELDS = [
   'pre_hf_lap', 'pre_hf_hp', 'verdict', 'mask_present', 'notes',
   'vp8_profile', 'liveness_status', 'pdf_checks', 'cadence_6hz_db', 'mod5_ratio',
   'vid_luma_std', 'vid_frame_diff', 'vid_near_dup_pct', 'vid_near_dup_text', 'vid_frames',
-  'doc_expired_only', 'study_id', 'study_arm', 'clip_at_rest_luma_std', 'projected_luma_std', 'run_folder',
+  'doc_expired_only', 'ineligible_reason', 'study_id', 'study_arm', 'clip_at_rest_luma_std', 'projected_luma_std', 'run_folder',
 ];
 
 function csvEscape(v) {
@@ -277,7 +277,12 @@ class RunStore {
         if (patch.pdf_checks !== undefined) rows[i].pdf_checks = String(patch.pdf_checks).slice(0, 24);
         if (patch.cadence_6hz_db !== undefined) rows[i].cadence_6hz_db = String(patch.cadence_6hz_db).slice(0, 24);
         if (patch.mod5_ratio !== undefined) rows[i].mod5_ratio = String(patch.mod5_ratio).slice(0, 24);
-        if (patch.run_folder !== undefined) rows[i].run_folder = String(patch.run_folder).slice(0, 128);
+        if (patch.run_folder !== undefined) {
+          const rf = String(patch.run_folder).trim().slice(0, 128);
+          if (rf === '' || /^[A-Za-z0-9._-]+$/.test(rf) && rf !== '.' && rf !== '..') {
+            rows[i].run_folder = rf;
+          }
+        }
         if (patch.pre_b3_int !== undefined) rows[i].pre_b3_int = String(patch.pre_b3_int).slice(0, 24);
         if (patch.post_b3_int !== undefined) rows[i].post_b3_int = String(patch.post_b3_int).slice(0, 24);
         if (patch.post_b3_ratio !== undefined) rows[i].post_b3_ratio = String(patch.post_b3_ratio).slice(0, 24);
@@ -289,6 +294,7 @@ class RunStore {
         if (patch.vid_near_dup_text !== undefined) rows[i].vid_near_dup_text = String(patch.vid_near_dup_text).slice(0, 32);
         if (patch.vid_frames !== undefined) rows[i].vid_frames = String(patch.vid_frames).slice(0, 16);
         if (patch.doc_expired_only !== undefined) rows[i].doc_expired_only = String(patch.doc_expired_only).slice(0, 8);
+        if (patch.ineligible_reason !== undefined) rows[i].ineligible_reason = String(patch.ineligible_reason).slice(0, 40);
         if (patch.study_id !== undefined) rows[i].study_id = String(patch.study_id).slice(0, 64);
         if (patch.study_arm !== undefined) rows[i].study_arm = String(patch.study_arm).slice(0, 64);
         if (patch.clip_at_rest_luma_std !== undefined) rows[i].clip_at_rest_luma_std = String(patch.clip_at_rest_luma_std).slice(0, 24);

@@ -516,7 +516,7 @@ body[data-platform="mac"] .topbar {
 .switch-sub { display: block; font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
 
 .verdict-grid {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: end;
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(175px, 215px) auto; gap: 14px; align-items: end;
   margin-bottom: 14px;
 }
 .verdict-pills { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -1530,6 +1530,40 @@ body[data-platform="mac"] .topbar {
   font-size: 11.5px;
   width: auto;
   white-space: nowrap;
+}
+.arm-builder-wrap { margin-top: 12px; }
+.arm-builder-table td { padding: 5px 6px; }
+.arm-builder-table .inp { height: 28px; font-size: 12px; padding: 0 7px; }
+.arm-builder-table .inp-lv { width: 42px; text-align: center; padding: 0 2px; }
+.arm-builder-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 10px;
+  gap: 10px;
+}
+.arm-clip-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  background: var(--g1);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+  margin-top: 4px;
+}
+.cal-hint-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--warn);
+  border: 1px solid rgba(245, 158, 11, 0.35);
 }
 .cal-summary-strip {
   display: flex;

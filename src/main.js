@@ -266,16 +266,17 @@ function buildFixtureRefsBlock(fixtureRefs) {
   };
 }
 
-function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, baseline, harData, pdfData, deliveredVideo, bundleFiles, fixtureRefs, studyMeta }) {
+function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, baseline, harData, pdfData, deliveredVideo, bundleFiles, fixtureRefs, studyMeta, ineligibleReason }) {
   const comparison = buildComparison(metrics, baseline);
   const oracle = bench.evaluateOracleVerdict(metrics, baseline);
   return {
-    schema_version: '1.5.0',
+    schema_version: '1.6.0',
     label,
     run_folder: runFolder || '',
     created_at: new Date().toISOString(),
     vp8_profile: (metrics && metrics.vp8_profile) || vp8Profile || 'ingest',
     study: studyMeta || null,
+    ineligible_reason: ineligibleReason || '',
     device: deviceInfo || null,
     bench: metrics || null,
     comparison,
@@ -509,6 +510,14 @@ async function saveRunInternal(payload, internalOpts = {}) {
     projected_luma_std: projectedLumaStd,
   } : null;
 
+  const explicitIneligible = studyMod.normalizeIneligibleReason(payload.ineligibleReason);
+  let ineligibleReason = explicitIneligible;
+  if (!ineligibleReason && pdfData && pdfData.is_document_expired) {
+    ineligibleReason = 'document_expired';
+  } else if (!ineligibleReason && studyMod.detectCallbackAccessDenied({ harData, notes: payload.notes, pdfData })) {
+    ineligibleReason = 'callback_access_denied';
+  }
+
   const oracleBundle = buildOracleBundle({
     label,
     runFolder: folderName,
@@ -522,6 +531,7 @@ async function saveRunInternal(payload, internalOpts = {}) {
     bundleFiles,
     fixtureRefs,
     studyMeta,
+    ineligibleReason,
   });
   fs.writeFileSync(path.join(folderPath, 'oracle.json'), JSON.stringify(oracleBundle, null, 2), 'utf8');
 
@@ -601,7 +611,8 @@ async function saveRunInternal(payload, internalOpts = {}) {
     vid_near_dup_pct: vidNearDupPct,
     vid_near_dup_text: vidNearDupText,
     vid_frames: vidFrames,
-    doc_expired_only: pdfData && pdfData.is_document_expired ? 'yes' : 'no',
+    doc_expired_only: ineligibleReason === 'document_expired' ? 'yes' : 'no',
+    ineligible_reason: ineligibleReason,
     study_id: studyId,
     study_arm: studyArm,
     clip_at_rest_luma_std: clipAtRestLumaStd !== null ? clipAtRestLumaStd.toFixed(3) : '',
@@ -890,11 +901,12 @@ app.whenReady().then(async () => {
     return device.probeDeviceAsync(ip !== undefined ? ip : cfg.ip, sshKey !== undefined ? sshKey : cfg.sshKey);
   });
 
-  ipcMain.handle('studio:applyPhysicsLevels', async (_, { ip, sshKey, levels } = {}) => {
+  ipcMain.handle('studio:applyPhysicsLevels', async (_, rawOpts) => {
+    const { ip, sshKey, levels, grain } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
     const cfg = loadSettings();
     const useIp = ip !== undefined ? ip : cfg.ip;
     const useKey = sshKey !== undefined ? sshKey : cfg.sshKey;
-    return device.applyPhysicsLevelsAsync(useIp, useKey, levels || {});
+    return device.applyPhysicsLevelsAsync(useIp, useKey, levels || {}, { grain });
   });
 
   ipcMain.handle('studio:pullSnapshot', async (_, { ip, sshKey } = {}) => {
@@ -1082,10 +1094,40 @@ app.whenReady().then(async () => {
     return { rows };
   });
 
-  ipcMain.handle('studio:updateRun', (_, { label, patch } = {}) => {
+  ipcMain.handle('studio:updateRun', (_, rawOpts) => {
+    const { label, patch } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
     if (!LABEL_RE.test(String(label || ''))) return { ok: false, error: 'Invalid run label.' };
-    const updated = store.updateRow(label, patch || {});
+    const srcPatch = (patch && typeof patch === 'object') ? patch : {};
+    // Allowlist strictly user-editable fields (never allow IPC to overwrite run_folder)
+    const cleanPatch = {};
+    if (srcPatch.verdict !== undefined) cleanPatch.verdict = srcPatch.verdict;
+    if (srcPatch.mask_present !== undefined) cleanPatch.mask_present = srcPatch.mask_present;
+    if (srcPatch.notes !== undefined) cleanPatch.notes = srcPatch.notes;
+    if (srcPatch.ineligible_reason !== undefined) {
+      const norm = studyMod.normalizeIneligibleReason(srcPatch.ineligible_reason);
+      cleanPatch.ineligible_reason = norm;
+      cleanPatch.doc_expired_only = norm === 'document_expired' ? 'yes' : 'no';
+    }
+    const updated = store.updateRow(label, cleanPatch);
     if (!updated) return { ok: false, error: 'Run not found.' };
+    if (cleanPatch.ineligible_reason !== undefined) {
+      const paths = store.getRunFilePaths(label);
+      const targetJsonPath = paths.oraclePath || paths.jsonPath;
+      if (targetJsonPath && fs.existsSync(targetJsonPath)) {
+        try {
+          const doc = JSON.parse(fs.readFileSync(targetJsonPath, 'utf8'));
+          doc.ineligible_reason = cleanPatch.ineligible_reason;
+          doc.ineligible_override = true;
+          const tmpP = `${targetJsonPath}.tmp_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
+          fs.writeFileSync(tmpP, JSON.stringify(doc, null, 2), 'utf8');
+          fs.renameSync(tmpP, targetJsonPath);
+        } catch (err) {
+          console.warn('updateRun oracle sync failed:', err.message);
+        }
+      }
+      const cfg = loadSettings();
+      if (cfg.exportDir && updated.run_folder) store.mirrorToExportDir(cfg.exportDir, updated.run_folder);
+    }
     return { ok: true, row: updated };
   });
 
@@ -1264,6 +1306,7 @@ app.whenReady().then(async () => {
         clip_at_rest_luma_std: manifest.clip_at_rest_luma_std ? Number(manifest.clip_at_rest_luma_std) : null,
         projected_luma_std: manifest.projected_luma_std ? Number(manifest.projected_luma_std) : null,
       } : null;
+      const existingIneligible = studyMod.normalizeIneligibleReason(manifest && manifest.ineligible_reason);
       bundle = buildOracleBundle({
         label,
         runFolder: folderName,
@@ -1277,22 +1320,35 @@ app.whenReady().then(async () => {
         bundleFiles,
         fixtureRefs,
         studyMeta: existingStudy,
+        ineligibleReason: existingIneligible,
       });
     } else {
-      bundle.schema_version = '1.5.0';
+      bundle.schema_version = '1.6.0';
       if (pdfData) bundle.vendor_pdf = pdfData;
       if (deliveredVideo) bundle.delivered_video = deliveredVideo;
       if (fixtureRefs) bundle.fixture_refs = buildFixtureRefsBlock(fixtureRefs);
       bundle.bundle_files = bundleFiles;
     }
-    fs.writeFileSync(oraclePath, JSON.stringify(bundle, null, 2), 'utf8');
 
     const patch = { run_folder: folderName };
     if (pdfData) {
       patch.liveness_status = pdfData.liveness.status;
       patch.pdf_checks = pdfData.summary.score_text;
       patch.doc_expired_only = pdfData.is_document_expired ? 'yes' : 'no';
+      const hasRealLiveness = pdfData.liveness && (pdfData.liveness.status === 'PASS' || pdfData.liveness.status === 'FAIL');
+      if (pdfData.is_document_expired) {
+        patch.ineligible_reason = 'document_expired';
+        bundle.ineligible_reason = 'document_expired';
+        bundle.ineligible_override = false;
+      } else if (hasRealLiveness && !bundle.ineligible_override) {
+        // A real vendor verification verdict supersedes an earlier auto-flagged exclusion
+        patch.ineligible_reason = '';
+        bundle.ineligible_reason = '';
+      }
     }
+    const tmpOracle = `${oraclePath}.tmp_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(tmpOracle, JSON.stringify(bundle, null, 2), 'utf8');
+    fs.renameSync(tmpOracle, oraclePath);
     if (deliveredVideo) {
       patch.vid_luma_std = deliveredVideo.luma_std.toFixed(3);
       patch.vid_frame_diff = deliveredVideo.frame_diff_mean.toFixed(3);
@@ -1359,7 +1415,15 @@ app.whenReady().then(async () => {
       const nearDupText = (dv && dv.near_dup_text) || (b2 && b2.near_dup_text) || r.vid_near_dup_text || '-';
       const frames = numOrNull(dv && dv.frame_count) ?? numOrNull(r.vid_frames) ?? numOrNull(oracleDoc && oracleDoc.bench && oracleDoc.bench.bench1 && oracleDoc.bench.bench1.frames);
 
-      const isDocExpired = Boolean(r.doc_expired_only === 'yes' || (pdf && pdf.is_document_expired));
+      const hasExplicitOverride = Boolean(oracleDoc && oracleDoc.ineligible_override);
+      const explicitReason = studyMod.normalizeIneligibleReason(
+        r.ineligible_reason || (oracleDoc && oracleDoc.ineligible_reason) || ''
+      );
+      const fallbackExpired = !hasExplicitOverride && r.doc_expired_only !== 'no' && Boolean(r.doc_expired_only === 'yes' || (pdf && pdf.is_document_expired));
+      const normReason = explicitReason || (fallbackExpired ? 'document_expired' : '');
+      const isDocExpired = normReason === 'document_expired';
+      const isCallbackDenied = normReason === 'callback_access_denied';
+      const isIneligible = Boolean(normReason);
       const livenessStatus = (pdf && pdf.liveness && pdf.liveness.status !== 'UNKNOWN')
         ? pdf.liveness.status
         : (r.liveness_status && r.liveness_status !== '-' ? r.liveness_status : (r.verdict === 'PASS' ? 'PASS' : (r.verdict === 'FAIL' ? 'FAIL' : 'UNKNOWN')));
@@ -1367,13 +1431,15 @@ app.whenReady().then(async () => {
       const isControl = r.verdict === 'control';
       const outcome = isDocExpired
         ? 'DOC_EXPIRED'
-        : (isControl
-          ? 'CONTROL'
-          : (livenessStatus === 'PASS'
-            ? 'PASS'
-            : (livenessStatus === 'FAIL'
-              ? 'FAIL'
-              : (r.verdict === 'PASS' ? 'PASS' : (r.verdict === 'FAIL' ? 'FAIL' : 'OTHER')))));
+        : (isCallbackDenied
+          ? 'CALLBACK_DENIED'
+          : (isControl
+            ? 'CONTROL'
+            : (livenessStatus === 'PASS'
+              ? 'PASS'
+              : (livenessStatus === 'FAIL'
+                ? 'FAIL'
+                : (r.verdict === 'PASS' ? 'PASS' : (r.verdict === 'FAIL' ? 'FAIL' : 'OTHER'))))));
 
       runItems.push({
         label: r.label,
@@ -1384,8 +1450,10 @@ app.whenReady().then(async () => {
         liveness_status: livenessStatus,
         pdf_checks: (pdf && pdf.summary && pdf.summary.score_text) || r.pdf_checks || '-',
         checks: (pdf && Array.isArray(pdf.checks)) ? pdf.checks : null,
+        ineligible_reason: normReason,
         is_document_expired: isDocExpired,
-        excluded_from_capture_stats: isDocExpired || isControl,
+        is_callback_denied: isCallbackDenied,
+        excluded_from_capture_stats: isIneligible || isControl,
         metric_source: dv ? 'delivered_video' : (b2 && typeof b2.luma_std === 'number' ? 'nv12_dump' : 'none'),
         luma_std: lumaStd,
         frame_diff_mean: frameDiff,
@@ -1396,6 +1464,7 @@ app.whenReady().then(async () => {
         source_path: r.source_path || (oracleDoc && oracleDoc.device && oracleDoc.device.source_path) || r.clip_name || '-',
         source_sha1: r.source_sha1 || (oracleDoc && oracleDoc.device && oracleDoc.device.source_sha1) || r.clip_sha8 || '-',
         physics: `${r.phys_flicker || '-'}/${r.phys_aeawb || '-'}/${r.phys_vignette || '-'}/${r.phys_focus || '-'}/${r.phys_shutter || '-'}`,
+        grain: r.grain || '-',
         study_id: r.study_id || (studyMeta && studyMeta.study_id) || '',
         study_arm: r.study_arm || (studyMeta && studyMeta.study_arm) || '',
         clip_at_rest_luma_std: numOrNull(r.clip_at_rest_luma_std) ?? numOrNull(studyMeta && studyMeta.clip_at_rest_luma_std),
@@ -1425,7 +1494,8 @@ app.whenReady().then(async () => {
             score_text: att.summary ? att.summary.score_text : '-',
             overall_verdict: att.overall_verdict,
             is_document_expired: Boolean(att.is_document_expired),
-            excluded_from_capture_stats: Boolean(att.excluded_from_capture_stats),
+            is_callback_denied: Boolean(isCallbackDenied),
+            excluded_from_capture_stats: Boolean(att.excluded_from_capture_stats || isIneligible),
             checks: att.checks || [],
           });
         }
@@ -1443,6 +1513,7 @@ app.whenReady().then(async () => {
     const passRuns = eligibleRuns.filter((x) => x.outcome === 'PASS');
     const failRuns = eligibleRuns.filter((x) => x.outcome === 'FAIL');
     const excludedRuns = runItems.filter((x) => x.is_document_expired);
+    const excludedCallbackRuns = runItems.filter((x) => x.is_callback_denied);
 
     const avgOf = (arr, fn) => {
       const vals = arr.map(fn).filter((v) => typeof v === 'number' && Number.isFinite(v));
@@ -1497,6 +1568,7 @@ app.whenReady().then(async () => {
         pass_runs: passRuns.length,
         fail_runs: failRuns.length,
         excluded_doc_expired_runs: excludedRuns.length,
+        excluded_callback_denied_runs: excludedCallbackRuns.length,
         excluded_doc_expired_attempts: excludedOtherAttempts,
         eligible_pdf_attempts: eligibleAttempts.length,
         pass_rate: eligibleRuns.length > 0 ? Number((passRuns.length / eligibleRuns.length).toFixed(4)) : null,
@@ -1606,6 +1678,41 @@ app.whenReady().then(async () => {
     } catch (e) {
       return { ok: false, error: e.message || 'Could not add study arm.' };
     }
+  });
+
+  ipcMain.handle('studio:removeStudyArm', (_, rawOpts) => {
+    try {
+      const { studyId, armId } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
+      const res = studyStore.removeArm(studyId, armId);
+      if (!res.ok) return res;
+      const { runItems } = collectRunItems();
+      const calibration = calStore.load();
+      return { ok: true, summary: studyMod.summarizeStudy(res.study, runItems, calibration) };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not remove study arm.' };
+    }
+  });
+
+  ipcMain.handle('studio:exportStudy', (_, rawOpts) => {
+    try {
+      const { studyId } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
+      const study = studyStore.getStudy(studyId);
+      if (!study) return { ok: false, error: 'Study not found.' };
+      const { runItems } = collectRunItems();
+      const calibration = calStore.load();
+      const summary = studyMod.summarizeStudy(study, runItems, calibration);
+      const cfg = loadSettings();
+      const out = studyMod.exportStudySummary(summary, store.runsDir, cfg.exportDir || null);
+      return { ok: true, ...out };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not export study summary.' };
+    }
+  });
+
+  ipcMain.handle('studio:openStudyExports', () => {
+    const studiesDir = path.join(store.runsDir, 'studies');
+    try { fs.mkdirSync(studiesDir, { recursive: true }); } catch (_) {}
+    return shell.openPath(studiesDir);
   });
 
   ipcMain.handle('studio:assignRunToArm', (_, rawOpts) => {
@@ -1786,6 +1893,7 @@ app.whenReady().then(async () => {
         bundleFiles: existingBundle ? existingBundle.bundle_files : null,
         fixtureRefs,
         studyMeta: existingBundle ? existingBundle.study : null,
+        ineligibleReason: existingBundle ? (existingBundle.ineligible_reason || '') : '',
       });
       fs.writeFileSync(oraclePath, JSON.stringify(bundle, null, 2), 'utf8');
 

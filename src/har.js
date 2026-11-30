@@ -272,6 +272,7 @@ function analyzeHarFile(harPath) {
   const mediasoupBitrates = [];
   const constraints = {};
   const sessionIds = new Set();
+  const callbackIssues = [];
   let totalWsFrames = 0;
 
   entries.forEach((e, idx) => {
@@ -284,6 +285,22 @@ function analyzeHarFile(harPath) {
       reqPath = u.pathname || '/';
     } catch (_) {
       reqPath = req.url || '/';
+    }
+    const fullUrl = String(req.url || '');
+    const status = Number(resp.status || 0);
+    const respMime = String((resp.content && resp.content.mimeType) || '').toLowerCase();
+    const locHdr = Array.isArray(resp.headers)
+      ? resp.headers.find((h) => h && typeof h.name === 'string' && h.name.toLowerCase() === 'location')
+      : null;
+    const locVal = locHdr && typeof locHdr.value === 'string' ? locHdr.value : '';
+    const accessDeniedRe = /access(?:%20|[_\s+-])?denied/i;
+    const hasExplicitDenied = accessDeniedRe.test(fullUrl) || accessDeniedRe.test(locVal);
+    const isCallbackNav = /(?:^|\/)(?:callback|oauth|sso)(?:\/|$|\?)/i.test(reqPath)
+      || (/callback/i.test(reqPath) && (respMime.includes('text/html') || status === 302 || status === 401 || status === 403));
+    if (hasExplicitDenied || (isCallbackNav && (status === 401 || status === 403))) {
+      if (callbackIssues.length < 10) {
+        callbackIssues.push({ status, path: reqPath, reason: hasExplicitDenied ? 'access_denied' : `http_${status}` });
+      }
     }
     if (typeof req.url === 'string') {
       const urlIds = req.url.match(ID_TOKEN_RE);
@@ -407,6 +424,10 @@ function analyzeHarFile(harPath) {
     sdp_lines: sdpLines,
     sdp_summary: sdpSummary,
     media_constraints: constraints,
+    callback_issues: {
+      access_denied: callbackIssues.length > 0,
+      matches: callbackIssues,
+    },
   };
 }
 

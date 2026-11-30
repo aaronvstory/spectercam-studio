@@ -536,10 +536,12 @@ async function pullActiveVideoClipAsync(ip, keyPath, remotePath, localPath, { ma
 const PHYSICS_KEYS = ['phys_flicker', 'phys_aeawb', 'phys_vignette', 'phys_focus', 'phys_shutter'];
 
 function sanitizePhysicsLevels(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
   const out = {};
-  for (const k of PHYSICS_KEYS) {
-    const val = src[k];
+  const isArr = Array.isArray(raw);
+  const src = raw && typeof raw === 'object' ? raw : {};
+  for (let i = 0; i < PHYSICS_KEYS.length; i++) {
+    const k = PHYSICS_KEYS[i];
+    const val = isArr ? raw[i] : src[k];
     if (typeof val === 'boolean') { out[k] = 0; continue; }
     const n = Math.round(Number(val));
     out[k] = Number.isFinite(n) ? Math.max(0, Math.min(3, n)) : 0;
@@ -547,11 +549,25 @@ function sanitizePhysicsLevels(raw) {
   return out;
 }
 
+function sanitizeGrainLevel(raw) {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return null;
+  } else if (typeof raw !== 'number') {
+    return null;
+  }
+  const n = Math.round(Number(raw));
+  return Number.isFinite(n) ? Math.max(0, Math.min(3, n)) : null;
+}
+
 // Writes 1-byte '0'..'3' reversible tmp tunables atomically (tmp + chmod 0666 + mv -f)
-// to BOTH /var/jb/tmp/.spcam_phys_* and validated $RDIR/.spcam_phys_* (matching vcamswap.c
-// read_tunable_dual last-writer-wins), with pre-write symlink checks and dual-path readback.
-function buildApplyPhysicsCommand(rawLevels) {
+// to BOTH /var/jb/tmp/.spcam_phys_* (and optional .spcam_grain) and validated $RDIR/.spcam_*
+// (matching vcamswap.c read_tunable_dual last-writer-wins), with pre-write symlink checks and dual-path readback.
+function buildApplyPhysicsCommand(rawLevels, opts = {}) {
   const lv = sanitizePhysicsLevels(rawLevels);
+  const rawGrain = (opts && opts.grain !== undefined) ? opts.grain : (rawLevels && rawLevels.grain);
+  const grain = sanitizeGrainLevel(rawGrain);
+  const writeKeys = grain !== null ? [...PHYSICS_KEYS, 'grain'] : [...PHYSICS_KEYS];
   const lines = [
     'set -e',
     'RDIR=/var/jb/tmp',
@@ -575,7 +591,7 @@ function buildApplyPhysicsCommand(rawLevels) {
     '  if [ -L "$F" ]; then rm -f "$T"; echo "ERR_SYMLINK=$F" >&2; exit 2; fi',
     '  mv -f "$T" "$F"',
     '}',
-    'for k in phys_flicker phys_aeawb phys_vignette phys_focus phys_shutter; do',
+    `for k in ${writeKeys.join(' ')}; do`,
     '  check_nolink "/var/jb/tmp/.spcam_$k"',
     '  if [ "$RDIR" != "/var/jb/tmp" ]; then check_nolink "$RDIR/.spcam_$k"; fi',
     'done',
@@ -585,8 +601,13 @@ function buildApplyPhysicsCommand(rawLevels) {
     lines.push(`write_flag "/var/jb/tmp/.spcam_${k}" "${v}"`);
     lines.push(`if [ "$RDIR" != "/var/jb/tmp" ]; then write_flag "$RDIR/.spcam_${k}" "${v}"; fi`);
   }
+  if (grain !== null) {
+    const gv = String(grain);
+    lines.push(`write_flag "/var/jb/tmp/.spcam_grain" "${gv}"`);
+    lines.push(`if [ "$RDIR" != "/var/jb/tmp" ]; then write_flag "$RDIR/.spcam_grain" "${gv}"; fi`);
+  }
   lines.push('echo "APPLIED_RDIR_PATH=$RDIR"');
-  lines.push('for k in phys_flicker phys_aeawb phys_vignette phys_focus phys_shutter; do');
+  lines.push(`for k in ${writeKeys.join(' ')}; do`);
   lines.push('  V=$(cat "/var/jb/tmp/.spcam_$k" 2>/dev/null | head -c 4)');
   lines.push('  echo "APPLIED_$k=${V:-err}"');
   lines.push('  if [ "$RDIR" != "/var/jb/tmp" ]; then');
@@ -594,12 +615,12 @@ function buildApplyPhysicsCommand(rawLevels) {
   lines.push('    echo "APPLIED_RDIR_$k=${VR:-err}"');
   lines.push('  fi');
   lines.push('done');
-  return { levels: lv, cmd: lines.join('\n') };
+  return { levels: lv, grain, cmd: lines.join('\n') };
 }
 
-async function applyPhysicsLevelsAsync(ip, keyPath, rawLevels) {
+async function applyPhysicsLevelsAsync(ip, keyPath, rawLevels, opts = {}) {
   if (!ip) return { ok: false, error: 'No iPhone IP configured.' };
-  const { levels, cmd } = buildApplyPhysicsCommand(rawLevels);
+  const { levels, grain, cmd } = buildApplyPhysicsCommand(rawLevels, opts);
   const res = await sshExecAsync(ip, keyPath, cmd, 12000);
   if (res.rc !== 0) {
     const detail = (res.stderr && res.stderr.includes('ERR_SYMLINK')) ? res.stderr
@@ -607,6 +628,7 @@ async function applyPhysicsLevelsAsync(ip, keyPath, rawLevels) {
     return {
       ok: false,
       levels,
+      grain,
       error: humanizeSshError(detail, ip, keyPath),
     };
   }
@@ -631,15 +653,24 @@ async function applyPhysicsLevelsAsync(ip, keyPath, rawLevels) {
       mismatches.push(`RDIR ${k}: expected ${levels[k]}, got ${readbackRdir[k] || 'missing'}`);
     }
   }
-  if (mismatches.length > 0) {
-    return { ok: false, levels, readback, readbackRdir, error: `Readback mismatch: ${mismatches.join('; ')}` };
+  if (grain !== null) {
+    if (readback.grain !== String(grain)) {
+      mismatches.push(`grain: expected ${grain}, got ${readback.grain || 'missing'}`);
+    }
+    if (rdirPath !== '/var/jb/tmp' && readbackRdir.grain !== String(grain)) {
+      mismatches.push(`RDIR grain: expected ${grain}, got ${readbackRdir.grain || 'missing'}`);
+    }
   }
-  return { ok: true, levels, readback, readbackRdir };
+  if (mismatches.length > 0) {
+    return { ok: false, levels, grain, readback, readbackRdir, error: `Readback mismatch: ${mismatches.join('; ')}` };
+  }
+  return { ok: true, levels, grain, readback, readbackRdir };
 }
 
 module.exports = {
   PHYSICS_KEYS,
   sanitizePhysicsLevels,
+  sanitizeGrainLevel,
   buildApplyPhysicsCommand,
   applyPhysicsLevelsAsync,
   machoTextSha256,

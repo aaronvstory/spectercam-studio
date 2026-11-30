@@ -328,6 +328,11 @@
         const txt = val === '0' ? 'OFF' : (val === '1' ? 'ON' : (val === '2' || val === '3' ? `Lv ${val}` : val));
         return `<span class="flag-chip${isOn ? ' on' : ''}">${name}: ${esc(txt)}</span>`;
       };
+      const grainChip = (val) => {
+        const gNum = parseDeviceGrain(val);
+        const txt = gNum !== null ? fmtGrain(gNum) : esc(val || '—');
+        return `<span class="flag-chip${gNum > 0 ? ' on' : ''}">Grain: ${esc(txt)}</span>`;
+      };
       const physLabel = (name, val) => {
         const isOn = val === '1' || val === '2' || val === '3';
         const txt = isOn ? `Lv ${val}` : (val === '0' || val === 'def' ? 'OFF' : val);
@@ -352,7 +357,7 @@
           ${flagLabel('PoolGuard', d.poolguard)}
           ${flagLabel('ColorTag', d.coltag)}
           ${flagLabel('LowLat', d.lowlat)}
-          ${flagLabel('Grain', d.grain)}
+          ${grainChip(d.grain)}
           ${flagLabel('Mirror', d.mirror)}
         </div>
         <div class="dev-flags" style="margin-top:6px">
@@ -572,6 +577,7 @@
         studyId: S.activeStudyArm ? S.activeStudyArm.studyId : '',
         studyArm: S.activeStudyArm ? S.activeStudyArm.armId : '',
         clipAtRestLumaStd: currentClipAtRestStd(),
+        ineligibleReason: $('f_ineligible_reason') ? $('f_ineligible_reason').value : '',
       });
       if (res.proxyStatus) renderProxyUI(res.proxyStatus);
       if (!res.ok) throw new Error(res.error || 'Failed to save capture.');
@@ -590,6 +596,7 @@
       setAttachment('har', null);
       setAttachment('pdf', null);
       $('f_notes').value = '';
+      if ($('f_ineligible_reason')) $('f_ineligible_reason').value = '';
       await refreshRuns();
       if (S.activeStudyArm) {
         await loadStudyView({ studyId: S.activeStudyArm.studyId, quiet: true });
@@ -723,6 +730,7 @@
         studyId: S.activeStudyArm ? S.activeStudyArm.studyId : '',
         studyArm: S.activeStudyArm ? S.activeStudyArm.armId : '',
         clipAtRestLumaStd: currentClipAtRestStd(),
+        ineligibleReason: $('f_ineligible_reason') ? $('f_ineligible_reason').value : '',
       });
       if (!res.ok) throw new Error(res.error || 'Could not save run.');
       logActivity(`Saved run folder "${res.runFolder || label}" (${res.row.verdict})`, 'ok');
@@ -735,6 +743,7 @@
       setAttachment('har', null);
       setAttachment('pdf', null);
       $('f_notes').value = '';
+      if ($('f_ineligible_reason')) $('f_ineligible_reason').value = '';
       resetTimer();
       await refreshRuns();
       if (S.activeStudyArm) {
@@ -1062,9 +1071,30 @@
     return PHYS_META.map((m) => Number(lv && lv[m.key]) || 0).join('/');
   }
 
-  function deviceMatchesLevels(levels) {
+  const GRAIN_NAMES = { 0: 'Off', 1: 'Balanced', 2: 'Light', 3: 'Strong' };
+
+  function fmtGrain(v) {
+    if (v === null || v === undefined || v === '' || v === '-') return '—';
+    const n = v === 'def' ? 1 : Number(v);
+    return Number.isFinite(n) ? (GRAIN_NAMES[n] || `G${n}`) : String(v);
+  }
+
+  function parseDeviceGrain(raw) {
+    if (raw === null || raw === undefined || raw === '' || raw === '-') return null;
+    if (raw === 'def') return 1;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.max(0, Math.min(3, Math.round(n))) : null;
+  }
+
+  function deviceMatchesLevels(levels, grain = null) {
     if (!S.device || !S.device.online || !levels) return false;
-    return PHYS_META.every((m) => parseDevicePhysLevel(S.device[m.key]) === (Number(levels[m.key]) || 0));
+    const physOk = PHYS_META.every((m) => parseDevicePhysLevel(S.device[m.key]) === (Number(levels[m.key]) || 0));
+    if (!physOk) return false;
+    if (grain !== null && grain !== undefined && grain !== '' && Number.isFinite(Number(grain))) {
+      const wantG = Math.max(0, Math.min(3, Math.round(Number(grain))));
+      if (parseDeviceGrain(S.device.grain) !== wantG) return false;
+    }
+    return true;
   }
 
   function currentClipAtRestStd() {
@@ -1083,7 +1113,7 @@
     return S.clipGateScore.luma_std;
   }
 
-  async function applyPhysicsLevelsFlow(levels, sourceLabel = 'recommended') {
+  async function applyPhysicsLevelsFlow(levels, sourceLabel = 'recommended', grain = null) {
     if (S.applyingPhysics) return null;
     if (!S.settings.ip) {
       toast('Configure your iPhone IP in Settings before applying physics levels.', { tone: 'bad', ms: 4200 });
@@ -1091,10 +1121,12 @@
       return null;
     }
     S.applyingPhysics = true;
-    const compact = compactLevels(levels);
-    const dismiss = toast(`Writing physics levels (${compact}) to iPhone...`, { ms: 10000 });
+    const hasGrain = grain !== null && grain !== undefined && grain !== '' && Number.isFinite(Number(grain));
+    const grainNum = hasGrain ? Math.max(0, Math.min(3, Math.round(Number(grain)))) : null;
+    const compact = compactLevels(levels) + (grainNum !== null ? ` · grain=${fmtGrain(grainNum)}` : '');
+    const dismiss = toast(`Writing ${compact} to iPhone...`, { ms: 10000 });
     try {
-      const res = await api.applyPhysicsLevels({ ip: S.settings.ip, sshKey: S.settings.sshKey, levels });
+      const res = await api.applyPhysicsLevels({ ip: S.settings.ip, sshKey: S.settings.sshKey, levels, grain: grainNum });
       dismiss();
       if (!res || !res.ok) {
         const err = (res && res.error) || 'Could not apply physics levels to iPhone.';
@@ -1104,6 +1136,9 @@
       }
       if (S.device && S.device.online && res.readback) {
         for (const m of PHYS_META) S.device[m.key] = String(res.readback[m.key]);
+        if (grainNum !== null && res.readback.grain !== undefined) {
+          S.device.grain = String(res.readback.grain);
+        }
         renderDeviceUI();
       } else {
         await probePhone({ quiet: true });
@@ -1112,8 +1147,8 @@
       if (S.view === 'analyze' && S.currentA) renderBackendBundleSection(S.currentA);
       renderActiveStudyBanner();
       if (S.view === 'study' && S.studySummary) renderStudyView();
-      logActivity(`Applied ${sourceLabel} physics (${compact}) to iPhone (.spcam_phys_*)`, 'ok');
-      toast(`Applied ${sourceLabel} physics (${compact}) to iPhone`, { tone: 'ok', ms: 4000 });
+      logActivity(`Applied ${sourceLabel} vector (${compact}) to iPhone`, 'ok');
+      toast(`Applied ${sourceLabel} (${compact}) to iPhone`, { tone: 'ok', ms: 4000 });
       return res;
     } finally {
       S.applyingPhysics = false;
@@ -1793,7 +1828,7 @@
       <div class="pf-kpi">
         <span class="pf-kpi-lbl">Capture-Eligible Runs</span>
         <b class="pf-kpi-val num">${st.eligible_runs || 0}</b>
-        <span class="pf-kpi-sub">Excluding Document Expired &amp; Control</span>
+        <span class="pf-kpi-sub">Excluding Ineligible &amp; Control</span>
       </div>
       <div class="pf-kpi tone-pass">
         <span class="pf-kpi-lbl">Liveness PASS</span>
@@ -1811,9 +1846,9 @@
         <span class="pf-kpi-sub">${st.pass_runs || 0} / ${st.eligible_runs || 0} eligible</span>
       </div>
       <div class="pf-kpi">
-        <span class="pf-kpi-lbl">Excluded (Doc Expired)</span>
-        <b class="pf-kpi-val num">${exclTotal}</b>
-        <span class="pf-kpi-sub">${st.excluded_doc_expired_runs || 0} runs · ${st.excluded_doc_expired_attempts || 0} prior PDF attempts</span>
+        <span class="pf-kpi-lbl">Excluded (Ineligible)</span>
+        <b class="pf-kpi-val num">${exclTotal + (st.excluded_callback_denied_runs || 0)}</b>
+        <span class="pf-kpi-sub">${st.excluded_doc_expired_runs || 0} doc exp · ${st.excluded_callback_denied_runs || 0} callback denied · ${st.excluded_doc_expired_attempts || 0} prior PDF</span>
       </div>
     `;
 
@@ -1970,7 +2005,7 @@
 
     // Capture Runs Ledger
     const visibleRuns = runs.slice().reverse().filter((r) => {
-      if (!S.pfShowExcluded && r.is_document_expired) return false;
+      if (!S.pfShowExcluded && (r.is_document_expired || r.is_callback_denied)) return false;
       return true;
     });
     const pfRunsBody = $('pf_runs_body');
@@ -1980,7 +2015,9 @@
       pfRunsBody.innerHTML = visibleRuns.map((r) => {
         const outBadge = r.is_document_expired
           ? '<span class="excluded-pill">Doc Expired (Excluded)</span>'
-          : `<span class="badge-st ${verdictBadgeClass(r.outcome === 'CONTROL' ? 'control' : r.outcome)}">${esc(r.outcome)}</span>`;
+          : (r.is_callback_denied
+            ? '<span class="excluded-pill">Callback Denied (Excluded)</span>'
+            : `<span class="badge-st ${verdictBadgeClass(r.outcome === 'CONTROL' ? 'control' : r.outcome)}">${esc(r.outcome)}</span>`);
         const srcBase = r.source_path && r.source_path !== '-' && r.source_path !== 'none'
           ? r.source_path.split('/').pop()
           : '—';
@@ -2208,7 +2245,13 @@
             ['LowLat', row.lowlat],
             ['Grain', row.grain],
             ['Mirror', row.mirror],
-          ].map(([k, v]) => `<span class="flag-chip${v === '1' ? ' on' : ''}">${k}: ${v === '1' ? 'ON' : (v === '0' ? 'OFF' : esc(v || '—'))}</span>`).join('')
+          ].map(([k, v]) => {
+            if (k === 'Grain') {
+              const gn = parseDeviceGrain(v);
+              return `<span class="flag-chip${gn > 0 ? ' on' : ''}">Grain: ${esc(gn !== null ? fmtGrain(gn) : (v || '—'))}</span>`;
+            }
+            return `<span class="flag-chip${v === '1' ? ' on' : ''}">${k}: ${v === '1' ? 'ON' : (v === '0' ? 'OFF' : esc(v || '—'))}</span>`;
+          }).join('')
         }</div></div>
         <div class="kv-box" style="grid-column:1/-1"><span>Camera Physics (0–3)</span><div class="dev-flags" style="margin-top:6px">${
           [
@@ -2230,6 +2273,15 @@
           ${['PASS', 'FAIL', 'ABORT', 'RETRY', 'control', 'pending'].map((v) =>
             `<option value="${v}"${row.verdict === v ? ' selected' : ''}>${v}</option>`
           ).join('')}
+        </select>
+      </div>
+
+      <div class="field">
+        <label class="field-lbl" for="d_ineligible">Capture Eligibility / Exclusion</label>
+        <select class="inp sel" id="d_ineligible">
+          <option value=""${!row.ineligible_reason && row.doc_expired_only !== 'yes' ? ' selected' : ''}>Eligible (include in capture &amp; study stats)</option>
+          <option value="callback_access_denied"${row.ineligible_reason === 'callback_access_denied' ? ' selected' : ''}>Excluded · Callback / Access Denied</option>
+          <option value="document_expired"${row.ineligible_reason === 'document_expired' || (!row.ineligible_reason && row.doc_expired_only === 'yes') ? ' selected' : ''}>Excluded · Document Expired</option>
         </select>
       </div>
 
@@ -2326,17 +2378,19 @@
     const tgt = sumArm ? sumArm.target_n : a.targetN;
     const wilTxt = sumArm && sumArm.wilson && sumArm.wilson.n > 0 ? ` · Pass ${sumArm.wilson.text}` : '';
     const lv = (sumArm && sumArm.physics_levels) || a.physicsLevels;
-    const matched = deviceMatchesLevels(lv);
+    const gr = (sumArm && sumArm.grain !== undefined) ? sumArm.grain : (a.grain !== undefined ? a.grain : 1);
+    const clipTxt = (sumArm && sumArm.clip) || a.clip || '';
+    const matched = deviceMatchesLevels(lv, gr);
     const applyPayload = esc(JSON.stringify(lv));
 
     el.hidden = false;
     el.innerHTML = `
       <div class="study-active-copy">
         <b>Active Study Arm: ${esc(a.armName)} (${elig}/${tgt} eligible${esc(wilTxt)})</b>
-        <span class="num">Next run auto-tags to <code>${esc(a.armId)}</code> · Target physics ${esc(compactLevels(lv))}${matched ? ' (matches iPhone ✓)' : ''}</span>
+        <span class="num">${clipTxt ? `Clip: ${esc(clipTxt)} · ` : ''}Physics ${esc(compactLevels(lv))} · Grain ${esc(fmtGrain(gr))}${matched ? ' (matches iPhone ✓)' : ''}</span>
       </div>
       <div class="study-active-actions">
-        <button class="btn btn-compact${matched ? '' : ' btn-primary'}" type="button" data-apply-levels="${applyPayload}" data-apply-label="${esc(a.armName)}">${matched ? 'Levels Applied ✓' : 'Apply Arm Levels'}</button>
+        <button class="btn btn-compact${matched ? '' : ' btn-primary'}" type="button" data-apply-levels="${applyPayload}" data-apply-grain="${gr}" data-apply-label="${esc(a.armName)}">${matched ? 'Vector Applied ✓' : 'Apply Arm Vector'}</button>
         <button class="btn btn-compact" id="btn_study_banner_back" type="button">View Study</button>
         <button class="btn btn-compact btn-ghost" id="btn_study_banner_exit" type="button">Exit Arm</button>
       </div>
@@ -2359,9 +2413,11 @@
       studyId: sum.study.id,
       studyName: sum.study.name,
       armId: arm.id,
-      armName: arm.name,
+      armName: arm.label || arm.name,
+      clip: arm.clip || '',
       targetN: arm.target_n,
       physicsLevels: arm.physics_levels,
+      grain: arm.grain !== undefined ? arm.grain : 1,
     };
     $('f_label').value = nextLabelForArm(arm.id);
     renderActiveStudyBanner();
@@ -2408,7 +2464,8 @@
   function renderArmCardHtml(arm, studyId) {
     const w = arm.wilson || { k: 0, n: 0, p: null, low: null, high: null, text: '—' };
     const isActive = Boolean(S.activeStudyArm && S.activeStudyArm.studyId === studyId && S.activeStudyArm.armId === arm.id);
-    const matched = deviceMatchesLevels(arm.physics_levels);
+    const armGrain = arm.grain !== undefined ? arm.grain : 1;
+    const matched = deviceMatchesLevels(arm.physics_levels, armGrain);
     const applyPayload = esc(JSON.stringify(arm.physics_levels));
     const statusCls = arm.complete ? 'badge-pass' : (arm.eligible_n > 0 ? 'badge-warn' : 'badge-dim');
     const statusTxt = arm.complete ? `Complete (${arm.eligible_n}/${arm.target_n})` : `${arm.eligible_n}/${arm.target_n} runs`;
@@ -2420,11 +2477,16 @@
     const physChips = PHYS_META.map((m) => {
       const v = Number(arm.physics_levels[m.key]) || 0;
       return `<span class="flag-chip${v > 0 ? ' on' : ''}">${m.label}: ${fmtPhysLv(v)}</span>`;
-    }).join('');
+    }).join('') + `<span class="flag-chip${armGrain > 0 ? ' on' : ''}">Grain: ${esc(fmtGrain(armGrain))}</span>`;
+
+    const exclNotes = [];
+    if (arm.doc_expired_excluded) exclNotes.push(`${arm.doc_expired_excluded} Doc Expired`);
+    if (arm.callback_denied_excluded) exclNotes.push(`${arm.callback_denied_excluded} Callback Denied`);
+
     const runChips = (arm.runs || []).length
       ? arm.runs.map((r) => {
           const cls = r.outcome === 'PASS' ? ' pass' : (r.outcome === 'FAIL' ? ' fail' : '');
-          const tag = r.is_document_expired ? 'Exp' : r.outcome;
+          const tag = r.is_document_expired ? 'Exp' : (r.is_callback_denied ? 'CB Denied' : r.outcome);
           return `<button class="arm-run-chip${cls}" type="button" data-open-run="${esc(r.label)}" title="Inspect ${esc(r.label)} in Oracle Analysis"><span class="num">${esc(r.label)}</span><b>${esc(tag)}</b></button>`;
         }).join('')
       : `<span style="font-size:11px;color:var(--ink-3)">No sessions logged yet.</span>`;
@@ -2433,8 +2495,9 @@
       <article class="arm-card${arm.complete ? ' complete' : ''}${isActive ? ' active-arm' : ''}">
         <div class="arm-card-head">
           <div>
-            <h3>${esc(arm.name)}</h3>
-            <div class="arm-card-sub">${esc(arm.notes || '')}${arm.doc_expired_excluded ? ` · ${arm.doc_expired_excluded} Doc Expired excluded` : ''}</div>
+            <h3>${esc(arm.label || arm.name)}</h3>
+            ${arm.clip ? `<div class="arm-clip-tag num">Clip: ${esc(arm.clip)}</div>` : ''}
+            <div class="arm-card-sub">${esc(arm.notes || '')}${exclNotes.length ? ` · Excluded: ${esc(exclNotes.join(', '))}` : ''}</div>
           </div>
           <span class="badge-st ${statusCls}">${esc(statusTxt)}</span>
         </div>
@@ -2457,7 +2520,7 @@
         <div class="arm-runs-list">${runChips}</div>
 
         <div class="arm-card-actions">
-          <button class="btn btn-compact" type="button" data-apply-levels="${applyPayload}" data-apply-label="${esc(arm.name)}">${matched ? 'On iPhone ✓' : 'Apply Levels'}</button>
+          <button class="btn btn-compact" type="button" data-apply-levels="${applyPayload}" data-apply-grain="${armGrain}" data-apply-label="${esc(arm.label || arm.name)}">${matched ? 'On iPhone ✓' : 'Apply Vector'}</button>
           <button class="btn btn-compact btn-primary" type="button" data-run-arm="${esc(arm.id)}">
             ${arm.complete ? 'Run Extra Session' : `Run Session ${arm.eligible_n + 1}/${arm.target_n}`}
           </button>
@@ -2492,8 +2555,9 @@
     const calValTxt = calObj.source === 'delivered_fit'
       ? `Delivered Fit (${calObj.sample_count})`
       : 'Bench Prior';
+    const hasSmallSample = Boolean(calEval.active_physics_samples > 0 && calEval.small_sample_hint);
     const calSubTxt = isNum(calEval.overall_mae)
-      ? `MAE ${calEval.overall_mae.toFixed(3)} (${isNum(calEval.overall_rel_error_pct) ? calEval.overall_rel_error_pct.toFixed(1) + '%' : '—'})${calEval.refit_recommended ? ' · refit recommended' : ''}`
+      ? `MAE ${calEval.overall_mae.toFixed(3)} (${isNum(calEval.overall_rel_error_pct) ? calEval.overall_rel_error_pct.toFixed(1) + '%' : '—'})${hasSmallSample ? ' · hint only (<6/arm)' : (calEval.refit_recommended ? ' · refit recommended' : '')}`
       : 'Run study cells to measure error';
 
     $('study_kpi_bar').innerHTML = `
@@ -2507,10 +2571,10 @@
         <b class="pf-kpi-val num">${ow.n > 0 ? `${Math.round(ow.p * 100)}% (${ow.k}/${ow.n})` : '—'}</b>
         <span class="pf-kpi-sub num">${ow.n > 0 ? `CI [${Math.round(ow.low * 100)}%–${Math.round(ow.high * 100)}%]` : 'No eligible sessions yet'}</span>
       </div>
-      <div class="pf-kpi ${p.excluded_doc_expired > 0 ? 'tone-warn' : ''}">
-        <span class="pf-kpi-lbl">Excluded (Doc Expired)</span>
-        <b class="pf-kpi-val num">${p.excluded_doc_expired}</b>
-        <span class="pf-kpi-sub">Excluded from pass-rate denominator</span>
+      <div class="pf-kpi ${(p.excluded_total || p.excluded_doc_expired) > 0 ? 'tone-warn' : ''}">
+        <span class="pf-kpi-lbl">Excluded (Ineligible)</span>
+        <b class="pf-kpi-val num">${p.excluded_total !== undefined ? p.excluded_total : p.excluded_doc_expired}</b>
+        <span class="pf-kpi-sub">${p.excluded_doc_expired || 0} doc exp · ${p.excluded_callback_denied || 0} callback denied</span>
       </div>
       <div class="pf-kpi ${calTone}">
         <span class="pf-kpi-lbl">Physics Table Calibration</span>
@@ -2648,12 +2712,16 @@
         }).join('')
       : `<tr><td colspan="9" style="color:var(--ink-3);text-align:center;padding:14px">No delivered + at-rest calibration pairs yet. Score a clip before capture (or log a Physics OFF cell) and run Physics ON sessions to compare projected vs delivered luma_std.</td></tr>`;
 
-    const calBannerCls = calEval.refit_recommended ? ' warn' : '';
+    const showSmallSampleHint = Boolean(calEval.active_physics_samples > 0 && calEval.small_sample_hint);
+    const calBannerCls = (calEval.refit_recommended || showSmallSampleHint) ? ' warn' : '';
+    const sampleCaveat = showSmallSampleHint
+      ? ` Small-sample hint only (min active arm n=${calEval.min_active_arm_n || 0} < ${calEval.min_samples_per_arm_required || 6}; keep fixed bench table as primary reference).`
+      : '';
     const calBannerText = calEval.refit_recommended
-      ? `Large projected-vs-delivered error detected (MAE ${calEval.overall_mae.toFixed(3)}, ${isNum(calEval.overall_rel_error_pct) ? calEval.overall_rel_error_pct.toFixed(1) + '%' : '—'} across ${calEval.total_samples} runs). Click Refit Table on Delivered to recalibrate recommendations.`
+      ? `Large projected-vs-delivered error detected (MAE ${calEval.overall_mae.toFixed(3)}, ${isNum(calEval.overall_rel_error_pct) ? calEval.overall_rel_error_pct.toFixed(1) + '%' : '—'} across ${calEval.active_physics_samples} active-physics runs).${sampleCaveat}`
       : (calObj.source === 'delivered_fit'
-        ? `Active table calibrated on ${calObj.sample_count} delivered runs (scale ${calObj.scale_factor}×${isNum(calObj.before_mae) && isNum(calObj.after_mae) ? `, MAE ${calObj.before_mae.toFixed(3)} → ${calObj.after_mae.toFixed(3)}` : ''}).`
-        : `Using initial bench prior (nv12_physics.h pre-VP8 Y-std).${isNum(calEval.overall_mae) ? ` Current study MAE: ${calEval.overall_mae.toFixed(3)} across ${calEval.total_samples} runs.` : ''}`);
+        ? `Active table calibrated on ${calObj.sample_count} delivered runs (scale ${calObj.scale_factor}×${isNum(calObj.before_mae) && isNum(calObj.after_mae) ? `, MAE ${calObj.before_mae.toFixed(3)} → ${calObj.after_mae.toFixed(3)}` : ''}).${sampleCaveat}`
+        : `Using fixed bench prior (nv12_physics.h pre-VP8 Y-std).${isNum(calEval.overall_mae) ? ` Active-physics MAE: ${calEval.overall_mae.toFixed(3)}.` : ''}${sampleCaveat}`);
 
     const curveRow = (label, lv, benchVal, activeVal) => {
       const delta = activeVal - benchVal;
@@ -2664,7 +2732,10 @@
     $('study_cal_body').innerHTML = `
       <div class="cal-summary-strip${calBannerCls}">
         <span>${esc(calBannerText)}</span>
-        <span class="badge-st ${calObj.source === 'delivered_fit' ? 'badge-pass' : 'badge-dim'}">${calObj.source === 'delivered_fit' ? 'Delivered Fit Active' : 'Bench Prior Active'}</span>
+        <div style="display:flex;gap:6px;align-items:center">
+          ${showSmallSampleHint ? '<span class="cal-hint-pill">Hint Only (&lt;6/arm)</span>' : ''}
+          <span class="badge-st ${calObj.source === 'delivered_fit' ? 'badge-pass' : 'badge-dim'}">${calObj.source === 'delivered_fit' ? 'Delivered Fit Active' : 'Bench Prior Active'}</span>
+        </div>
       </div>
       <div class="table-wrap">
         <table class="data-table compact">
@@ -3042,15 +3113,89 @@
       };
     }
 
-    // Delegated click handler for all "Apply Levels to iPhone" buttons (Clip Gate, Oracle, Study Banner, Arm Cards)
+    // Delegated click handler for all "Apply Levels / Vector to iPhone" buttons
     document.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-apply-levels]');
       if (!btn || btn.disabled) return;
       try {
         const levels = JSON.parse(btn.dataset.applyLevels);
-        applyPhysicsLevelsFlow(levels, btn.dataset.applyLabel || 'recommended');
+        const grain = btn.dataset.applyGrain !== undefined && btn.dataset.applyGrain !== '' ? Number(btn.dataset.applyGrain) : null;
+        applyPhysicsLevelsFlow(levels, btn.dataset.applyLabel || 'recommended', grain);
       } catch (_) {}
     });
+
+    // Named-Arm Study Builder helpers
+    function addBuilderArmRow(arm = {}) {
+      const tb = $('study_builder_rows');
+      if (!tb) return;
+      const pv = Array.isArray(arm.physics_levels)
+        ? arm.physics_levels
+        : [
+            arm.physics_levels ? arm.physics_levels.phys_flicker : 0,
+            arm.physics_levels ? arm.physics_levels.phys_aeawb : 0,
+            arm.physics_levels ? arm.physics_levels.phys_vignette : 0,
+            arm.physics_levels ? arm.physics_levels.phys_focus : 0,
+            arm.physics_levels ? arm.physics_levels.phys_shutter : 0,
+          ];
+      const gr = (arm.grain != null && arm.grain !== '' && Number.isFinite(Number(arm.grain))) ? Number(arm.grain) : 1;
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><input class="inp" data-b="label" value="${esc(arm.label || '')}" placeholder="e.g. Flicker L2 Only"></td>
+        <td><input class="inp" data-b="clip" value="${esc(arm.clip || '')}" placeholder="e.g. baseline_clip.mp4 or Below-band"></td>
+        <td><input class="inp num inp-lv" data-b="target_n" type="number" min="1" max="50" value="${Number(arm.target_n) || 3}"></td>
+        <td><input class="inp num inp-lv" data-b="fl" type="number" min="0" max="3" value="${Number(pv[0]) || 0}"></td>
+        <td><input class="inp num inp-lv" data-b="ae" type="number" min="0" max="3" value="${Number(pv[1]) || 0}"></td>
+        <td><input class="inp num inp-lv" data-b="vi" type="number" min="0" max="3" value="${Number(pv[2]) || 0}"></td>
+        <td><input class="inp num inp-lv" data-b="fo" type="number" min="0" max="3" value="${Number(pv[3]) || 0}"></td>
+        <td><input class="inp num inp-lv" data-b="sh" type="number" min="0" max="3" value="${Number(pv[4]) || 0}"></td>
+        <td>
+          <select class="inp sel sel-sm" data-b="grain">
+            <option value="0"${gr === 0 ? ' selected' : ''}>0 · Off</option>
+            <option value="1"${gr === 1 ? ' selected' : ''}>1 · Balanced</option>
+            <option value="2"${gr === 2 ? ' selected' : ''}>2 · Light</option>
+            <option value="3"${gr === 3 ? ' selected' : ''}>3 · Strong</option>
+          </select>
+        </td>
+        <td><button class="btn btn-ghost btn-icon btn-xs" data-b="del" type="button" title="Remove arm">×</button></td>
+      `;
+      tr.querySelector('[data-b="del"]').onclick = () => {
+        if (tb.children.length > 1) tr.remove();
+      };
+      tb.appendChild(tr);
+    }
+
+    function loadBuilderTemplate(kind) {
+      const tb = $('study_builder_rows');
+      if (!tb) return;
+      tb.innerHTML = '';
+      if (kind === 'ablation') {
+        $('study_new_name').value = '5-Arm Physics Ablation (Level 2)';
+        $('study_new_desc').value = 'Five arms with one physics toggle at Level 2 and the rest OFF, same clip and grain.';
+        [
+          { label: 'Flicker L2 Only', clip: 'Baseline clip', target_n: 3, physics_levels: [2, 0, 0, 0, 0], grain: 1 },
+          { label: 'AE/AWB L2 Only', clip: 'Baseline clip', target_n: 3, physics_levels: [0, 2, 0, 0, 0], grain: 1 },
+          { label: 'Vignette L2 Only', clip: 'Baseline clip', target_n: 3, physics_levels: [0, 0, 2, 0, 0], grain: 1 },
+          { label: 'Focus L2 Only', clip: 'Baseline clip', target_n: 3, physics_levels: [0, 0, 0, 2, 0], grain: 1 },
+          { label: 'Shutter L2 Only', clip: 'Baseline clip', target_n: 3, physics_levels: [0, 0, 0, 0, 2], grain: 1 },
+        ].forEach(addBuilderArmRow);
+      } else if (kind === 'custom') {
+        $('study_new_name').value = 'Content Comparison (Fixed Physics)';
+        $('study_new_desc').value = 'Compare clips under the exact same physics vector and grain.';
+        [
+          { label: 'Clip A', clip: 'clip_a.mp4', target_n: 3, physics_levels: [1, 2, 1, 1, 1], grain: 1 },
+          { label: 'Clip B', clip: 'clip_b.mp4', target_n: 3, physics_levels: [1, 2, 1, 1, 1], grain: 1 },
+        ].forEach(addBuilderArmRow);
+      } else {
+        $('study_new_name').value = '2×2 Study: Clip Band × Physics';
+        $('study_new_desc').value = 'Clip band (below / in-band) × camera physics (off / on), 3 eligible runs per cell.';
+        [
+          { label: 'Below-Band × Physics OFF', clip: 'Below-band clip', target_n: 3, physics_levels: [0, 0, 0, 0, 0], grain: 1 },
+          { label: 'Below-Band × Physics ON', clip: 'Below-band clip', target_n: 3, physics_levels: [1, 3, 1, 2, 1], grain: 1 },
+          { label: 'In-Band × Physics OFF', clip: 'In-band clip', target_n: 3, physics_levels: [0, 0, 0, 0, 0], grain: 1 },
+          { label: 'In-Band × Physics ON', clip: 'In-band clip', target_n: 3, physics_levels: [0, 1, 1, 1, 1], grain: 1 },
+        ].forEach(addBuilderArmRow);
+      }
+    }
 
     // Study & Calibration controls
     if ($('study_selector')) {
@@ -3064,16 +3209,36 @@
           S.calibration = r.calibration;
           S.selectedStudyId = id;
           updateStudyNavBadge();
+          renderActiveStudyBanner();
           renderStudyView();
         }
       };
     }
     if ($('btn_study_refresh')) $('btn_study_refresh').onclick = () => loadStudyView();
+    if ($('btn_study_export')) {
+      $('btn_study_export').onclick = async () => {
+        const r = await api.exportStudy({ studyId: S.selectedStudyId || undefined });
+        if (!r || !r.ok) return toast((r && r.error) || 'Could not export study summary.', { tone: 'bad' });
+        logActivity(`Exported study summary: ${r.mdName} + ${r.jsonName}`, 'ok');
+        toast(`Exported ${r.mdName} + ${r.jsonName}`, {
+          tone: 'ok',
+          action: { label: 'Open Folder', onClick: () => api.openStudyExports() },
+          ms: 5500,
+        });
+      };
+    }
+    if ($('btn_tpl_2x2')) $('btn_tpl_2x2').onclick = () => loadBuilderTemplate('2x2');
+    if ($('btn_tpl_ablation')) $('btn_tpl_ablation').onclick = () => loadBuilderTemplate('ablation');
+    if ($('btn_tpl_custom')) $('btn_tpl_custom').onclick = () => loadBuilderTemplate('custom');
+    if ($('btn_builder_add_row')) $('btn_builder_add_row').onclick = () => addBuilderArmRow({ label: '', clip: '', target_n: 3, physics_levels: [0, 0, 0, 0, 0], grain: 1 });
     if ($('btn_study_new_toggle')) {
       $('btn_study_new_toggle').onclick = () => {
         const p = $('study_new_panel');
         p.hidden = !p.hidden;
-        if (!p.hidden) $('study_new_name').focus();
+        if (!p.hidden) {
+          if (!$('study_builder_rows').children.length) loadBuilderTemplate('ablation');
+          $('study_new_name').focus();
+        }
       };
     }
     if ($('btn_study_create_cancel')) {
@@ -3081,24 +3246,41 @@
     }
     if ($('btn_study_create_confirm')) {
       $('btn_study_create_confirm').onclick = async () => {
-        const name = $('study_new_name').value.trim() || '2×2 Study: Clip Band × Physics';
-        const targetN = Math.max(1, Math.min(50, Math.round(Number($('study_new_n').value) || 3)));
-        const arms = [
-          { id: 'below_phys_off', name: 'Below-Band × Physics OFF', clip_band: 'below', physics_mode: 'off', target_n: targetN, physics_levels: { phys_flicker: 0, phys_aeawb: 0, phys_vignette: 0, phys_focus: 0, phys_shutter: 0 } },
-          { id: 'below_phys_on', name: 'Below-Band × Physics ON', clip_band: 'below', physics_mode: 'on', target_n: targetN, physics_levels: { phys_flicker: 1, phys_aeawb: 3, phys_vignette: 1, phys_focus: 2, phys_shutter: 1 } },
-          { id: 'inband_phys_off', name: 'In-Band × Physics OFF', clip_band: 'inband', physics_mode: 'off', target_n: targetN, physics_levels: { phys_flicker: 0, phys_aeawb: 0, phys_vignette: 0, phys_focus: 0, phys_shutter: 0 } },
-          { id: 'inband_phys_on', name: 'In-Band × Physics ON', clip_band: 'inband', physics_mode: 'on', target_n: targetN, physics_levels: { phys_flicker: 0, phys_aeawb: 1, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 } },
-        ];
-        const r = await api.createStudy({ name, arms });
+        const name = $('study_new_name').value.trim() || 'Named-Arm Study';
+        const description = $('study_new_desc') ? $('study_new_desc').value.trim() : '';
+        const rows = [...document.querySelectorAll('#study_builder_rows tr')];
+        const arms = rows.map((tr, idx) => {
+          const val = (k) => { const el = tr.querySelector(`[data-b="${k}"]`); return el ? el.value : ''; };
+          const lbl = val('label').trim() || `Arm ${idx + 1}`;
+          const clip = val('clip').trim();
+          const lowLbl = lbl.toLowerCase();
+          const clipBand = lowLbl.includes('below') ? 'below' : (lowLbl.includes('in-band') || lowLbl.includes('inband') ? 'inband' : 'custom');
+          return {
+            label: lbl,
+            clip,
+            clip_band: clipBand,
+            target_n: Math.max(1, Math.min(50, Math.round(Number(val('target_n')) || 3))),
+            physics_levels: [
+              Number(val('fl')) || 0,
+              Number(val('ae')) || 0,
+              Number(val('vi')) || 0,
+              Number(val('fo')) || 0,
+              Number(val('sh')) || 0,
+            ],
+            grain: Number(val('grain')) || 0,
+          };
+        });
+        if (!arms.length) return toast('Add at least 1 named arm.', { tone: 'bad' });
+        const r = await api.createStudy({ name, description, arms });
         if (!r || !r.ok) return toast((r && r.error) || 'Could not create study.', { tone: 'bad' });
         $('study_new_panel').hidden = true;
-        $('study_new_name').value = '';
         S.studyList = r.list;
         S.studySummary = r.summary;
         S.selectedStudyId = r.study.id;
         updateStudyNavBadge();
+        renderActiveStudyBanner();
         renderStudyView();
-        toast(`Created study "${r.study.name}" (${targetN} runs/cell)`, { tone: 'ok' });
+        toast(`Created "${r.study.name}" (${r.study.arms.length} arms)`, { tone: 'ok' });
       };
     }
     async function refreshRecsAfterCalibrationChange() {
@@ -3213,11 +3395,13 @@
       if (!S.drawerLabel) return;
       const verdict = $('d_verdict').value;
       const notes = $('d_notes').value.trim();
-      const r = await api.updateRun(S.drawerLabel, { verdict, notes });
+      const ineligible_reason = $('d_ineligible') ? $('d_ineligible').value : undefined;
+      const r = await api.updateRun(S.drawerLabel, { verdict, notes, ineligible_reason });
       if (!r.ok) return toast(r.error || 'Update failed', { tone: 'bad' });
       toast(`Updated "${S.drawerLabel}"`, { tone: 'ok' });
       await refreshRuns();
       await loadStudyView({ quiet: true });
+      if (S.view === 'passfail') loadPassFailView();
       openDrawer(S.drawerLabel);
     };
     $('btn_drawer_delete').onclick = async () => {
