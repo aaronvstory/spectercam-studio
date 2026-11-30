@@ -6,7 +6,14 @@
 
   const S = {
     meta: null,
-    settings: { ip: '', sshKey: '', proxyPort: 8888, vp8Profile: 'ingest', vp8Bitrate: '936k', size: '480x640', exportDir: '', acceptedFixturePath: '', flaggedFixturePath: '' },
+    settings: { ip: '', sshKey: '', proxyPort: 8888, vp8Profile: 'ingest', vp8Bitrate: '936k', size: '480x640', exportDir: '', acceptedFixturePath: '', flaggedFixturePath: '', uiMode: 'modern', profileOverride: 'auto' },
+    uiMode: 'modern',
+    profileOverride: 'auto',
+    modernView: 'capture',
+    labTab: 'study',
+    sessFilter: 'ALL',
+    sessQuery: '',
+    oracleLoadSeq: 0,
     device: null,
     fixtureRefs: null,
     calibration: null,
@@ -69,6 +76,17 @@
     return typeof v === 'number' && Number.isFinite(v);
   }
 
+  function parseFiniteNum(v) {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+    if (typeof v === 'string') {
+      const s = v.trim().replace(/%$/, '');
+      if (!s || s === '-') return null;
+      const n = Number(s);
+      return Number.isFinite(n) ? n : null;
+    }
+    return null;
+  }
+
   function safeImageDataUrl(u) {
     return typeof u === 'string' && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(u) ? u : '';
   }
@@ -126,10 +144,334 @@
     while (list.children.length > 40) list.lastChild.remove();
   }
 
-  // ==================== NAVIGATION ====================
-  function switchView(name) {
+  // ==================== MODERN UI, PROFILE, STATUS STRIP & NAVIGATION ====================
+  function syncRunLabel(val) {
+    const f1 = $('f_label');
+    const f2 = $('f_label_quick');
+    if (f1 && f1.value !== val) f1.value = val;
+    if (f2 && f2.value !== val) f2.value = val;
+  }
+
+  function resolveCaptureProfile() {
+    if (S.profileOverride === 'general' || S.profileOverride === 'verification') {
+      return { profile: S.profileOverride, source: 'pinned', reason: 'operator override' };
+    }
+    if (S.activeStudyArm) {
+      return { profile: 'verification', source: 'auto', reason: `active arm (${S.activeStudyArm.armName})` };
+    }
+    if (S.capturing && S.proxy && S.proxy.stats && S.proxy.stats.detectEvents > 0) {
+      return { profile: 'verification', source: 'auto', reason: 'live liveness detect socket' };
+    }
+    if (S.pdfPath) {
+      return { profile: 'verification', source: 'auto', reason: 'vendor PDF attached' };
+    }
+    const inspectingSessions = S.uiMode === 'modern' ? S.modernView === 'sessions' : S.view === 'analyze';
+    if (
+      inspectingSessions &&
+      S.currentA &&
+      (S.currentA.pdf ||
+        (S.currentA.har && S.currentA.har.detect_summary && S.currentA.har.detect_summary.total_frames > 0))
+    ) {
+      return { profile: 'verification', source: 'auto', reason: 'session verification artifact' };
+    }
+    return { profile: 'general', source: 'auto', reason: 'default general capture' };
+  }
+
+  function renderStatusStrip() {
+    const resolved = resolveCaptureProfile();
+    document.body.dataset.profile = resolved.profile;
+
+    const devDot = $('ss_dev_dot');
+    const devTxt = $('ss_dev_txt');
+    const physEl = $('ss_physics');
+    if (devDot && devTxt && physEl) {
+      const d = S.device;
+      if (S.probing) {
+        devDot.className = 'dot busy';
+        devTxt.textContent = `Connecting ${S.settings.ip || ''}...`;
+      } else if (d && d.online) {
+        const model = d.device_model || 'iPhone';
+        const sha = d.engine_text_sha8 || '—';
+        devDot.className = 'dot ok';
+        devTxt.textContent = `${model} · v${d.build_ver} (${sha})`;
+        const physVec = PHYS_META.map((m) => {
+          const lv = parseDevicePhysLevel(d[m.key]);
+          return lv !== null ? lv : 0;
+        }).join('/');
+        physEl.textContent = `Phys ${physVec} · Grain ${fmtGrain(d.grain)}`;
+      } else {
+        const hasIp = !!S.settings.ip;
+        devDot.className = `dot${d && d.error ? ' bad' : ''}`;
+        devTxt.textContent = hasIp && d && d.error ? `Offline · ${S.settings.ip}` : 'No iPhone';
+        physEl.textContent = 'Phys — · Grain —';
+      }
+    }
+
+    const armEl = $('ss_arm');
+    if (armEl) {
+      if (S.activeStudyArm) {
+        armEl.className = 'ss-seg arm-on';
+        armEl.textContent = `Arm: ${S.activeStudyArm.armName}`;
+      } else {
+        armEl.className = 'ss-seg';
+        armEl.textContent = 'No active arm';
+      }
+    }
+
+    const capEl = $('ss_capture');
+    const capDot = $('ss_cap_dot');
+    const capTxt = $('ss_cap_txt');
+    if (capEl && capDot && capTxt) {
+      if (S.capturing) {
+        capEl.className = 'ss-seg cap-live';
+        capDot.className = 'dot bad';
+        capTxt.textContent = `Capturing · ${fmtClock(S.tElapsed)}`;
+      } else if (S.proxy && S.proxy.running) {
+        capEl.className = 'ss-seg';
+        capDot.className = 'dot ok';
+        capTxt.textContent = `Proxy :${S.proxy.port || 8888}`;
+      } else {
+        capEl.className = 'ss-seg';
+        capDot.className = 'dot';
+        capTxt.textContent = 'Idle';
+      }
+    }
+
+    const profBtn = $('ss_profile');
+    const profTxt = $('ss_profile_txt');
+    if (profBtn && profTxt) {
+      const label = resolved.profile === 'verification' ? 'Verification' : 'General';
+      profTxt.textContent = `${label} · ${resolved.source}`;
+      profBtn.className = `ss-profile-pill${resolved.profile === 'verification' ? ' is-verif' : ''}${resolved.source === 'pinned' ? ' is-pinned' : ''}`;
+      profBtn.title = `Capture profile: ${label} (${resolved.source}: ${resolved.reason}). Click to override.`;
+    }
+    document.querySelectorAll('#profile_menu .pm-opt').forEach((opt) => {
+      opt.classList.toggle('on', opt.dataset.profOpt === S.profileOverride);
+    });
+  }
+
+  async function setProfileOverride(mode, { persist = false } = {}) {
+    const m = ['auto', 'general', 'verification'].includes(mode) ? mode : 'auto';
+    S.profileOverride = m;
+    const menu = $('profile_menu');
+    if (menu) menu.hidden = true;
+    renderStatusStrip();
+    if (persist) {
+      try { S.settings = await api.saveSettings({ profileOverride: m }); } catch (_) {}
+    }
+  }
+
+  function updateCaptureDrawerSummaries() {
+    const gateMeta = $('drawer_gate_meta');
+    if (gateMeta) {
+      if (S.clipGateScore && S.clipGateScore.band) {
+        const std = isNum(S.clipGateScore.luma_std) ? S.clipGateScore.luma_std.toFixed(2) : '—';
+        gateMeta.textContent = `${S.clipGateScore.band.label} · std ${std} · dup ${S.clipGateScore.near_dup_text || '—'}`;
+      } else {
+        gateMeta.textContent = 'Optional · score a clip before capture';
+      }
+    }
+    const filesMeta = $('drawer_files_meta');
+    if (filesMeta) {
+      const cnt = [S.binPath, S.harPath, S.pdfPath].filter(Boolean).length;
+      const inel = $('f_ineligible_reason') ? $('f_ineligible_reason').value : '';
+      const eligTxt = inel === 'callback_access_denied'
+        ? 'Excluded (CB)'
+        : (inel === 'document_expired' ? 'Excluded (Exp)' : 'Eligible');
+      filesMeta.textContent = `${S.verdict} · ${eligTxt} · ${cnt} file${cnt === 1 ? '' : 's'}`;
+    }
+    const devMeta = $('drawer_dev_meta');
+    if (devMeta) {
+      const armOn = $('f_arm_dump') && $('f_arm_dump').checked;
+      if (S.device && S.device.online) {
+        devMeta.textContent = `Auto-dump ${armOn ? 'ON' : 'OFF'} · ${S.device.engine_mode || 'KEYED'}`;
+      } else {
+        devMeta.textContent = 'Telemetry & activity log';
+      }
+    }
+  }
+
+  function openPopQr() {
+    if ($('profile_menu')) $('profile_menu').hidden = true;
+    if ($('pop_tester_scrim')) $('pop_tester_scrim').hidden = true;
+    if ($('pop_qr_scrim')) $('pop_qr_scrim').hidden = false;
+  }
+
+  function closePopQr() {
+    if ($('pop_qr_scrim')) $('pop_qr_scrim').hidden = true;
+  }
+
+  function openPopTester() {
+    if ($('profile_menu')) $('profile_menu').hidden = true;
+    if ($('pop_qr_scrim')) $('pop_qr_scrim').hidden = true;
+    if ($('pop_tester_scrim')) $('pop_tester_scrim').hidden = false;
+  }
+
+  function closePopTester() {
+    if ($('pop_tester_scrim')) $('pop_tester_scrim').hidden = true;
+  }
+
+  function switchLabTab(tab) {
+    const t = ['study', 'passfail', 'calibration'].includes(tab) ? tab : 'study';
+    S.labTab = t;
+    document.querySelectorAll('#lab_subtab_bar .lab-tab').forEach((b) => {
+      b.classList.toggle('on', b.dataset.labTab === t);
+    });
+    if (S.uiMode !== 'modern') return;
+
+    const host = $('lab_content_host');
+    const canvas = $('canvas');
+    const vStudy = $('view_study');
+    const vPf = $('view_passfail');
+    const vRuns = $('view_runs');
+    if (!host || !canvas || !vStudy || !vPf) return;
+
+    if (t === 'passfail') {
+      S.view = 'passfail';
+      vStudy.classList.remove('on');
+      if (vStudy.parentElement !== canvas) canvas.insertBefore(vStudy, vRuns);
+      vPf.classList.add('on');
+      if (vPf.parentElement !== host) host.appendChild(vPf);
+      canvas.scrollTop = 0;
+      loadPassFailView();
+    } else {
+      S.view = 'study';
+      vPf.classList.remove('on');
+      if (vPf.parentElement !== canvas) canvas.insertBefore(vPf, vRuns);
+      vStudy.dataset.labMode = t;
+      vStudy.classList.add('on');
+      if (vStudy.parentElement !== host) host.appendChild(vStudy);
+      canvas.scrollTop = 0;
+      loadStudyView();
+    }
+  }
+
+  function switchModernView(mview, labTab = null, { autoLoad = true } = {}) {
+    const target = ['capture', 'sessions', 'lab'].includes(mview) ? mview : 'capture';
+    S.modernView = target;
+    document.querySelectorAll('#nav_modern .nav-item').forEach((b) => {
+      b.classList.toggle('on', b.dataset.mview === target);
+    });
+    const menu = $('profile_menu');
+    if (menu) menu.hidden = true;
+    closeDrawer();
+
+    const canvas = $('canvas');
+    if (canvas) {
+      [...canvas.children].forEach((el) => {
+        if (el.classList && el.classList.contains('view')) {
+          el.classList.toggle('on', el.id === `view_${target}`);
+        }
+      });
+      canvas.scrollTop = 0;
+    }
+
+    if (target === 'capture') {
+      S.view = 'capture';
+    } else if (target === 'sessions') {
+      S.view = 'analyze';
+      renderSessionsRail();
+      if (autoLoad) {
+        if (!S.currentA && S.runs.length) {
+          const preferred = S.runs[S.runs.length - 1];
+          if (preferred) {
+            $('sel_runA').value = preferred.label;
+            loadSelectedOracle();
+          }
+        } else if (S.currentA) {
+          renderOracle(S.currentA, S.currentB);
+        } else {
+          renderOracle(null, null);
+        }
+      }
+    } else if (target === 'lab') {
+      switchLabTab(labTab || S.labTab || 'study');
+    }
+    renderStatusStrip();
+  }
+
+  async function applyUiMode(mode, { persist = false } = {}) {
+    const m = mode === 'classic' ? 'classic' : 'modern';
+    S.uiMode = m;
+    document.body.dataset.ui = m;
+    const toggleLbl = $('btn_toggle_ui_lbl');
+    if (toggleLbl) toggleLbl.textContent = m === 'modern' ? 'Classic UI' : 'Modern UI';
+    closePopQr();
+    closePopTester();
+    const menu = $('profile_menu');
+    if (menu) menu.hidden = true;
+
+    const canvas = $('canvas');
+    const vRuns = $('view_runs');
+    const vPf = $('view_passfail');
+    const vStudy = $('view_study');
+    const vTester = $('view_tester');
+    const vAnalyze = $('view_analyze');
+    const qrPanel = $('qr_setup_panel');
+    const harDeep = $('har_deep_inner');
+
+    if (m === 'modern') {
+      if (qrPanel && $('pop_qr_host')) $('pop_qr_host').appendChild(qrPanel);
+      if (vTester && $('pop_tester_host')) $('pop_tester_host').appendChild(vTester);
+      if (vAnalyze && $('sessions_detail_host')) $('sessions_detail_host').appendChild(vAnalyze);
+      if (harDeep && $('session_details_har_slot')) $('session_details_har_slot').appendChild(harDeep);
+
+      const dGate = $('drawer_clip_gate');
+      const dFiles = $('drawer_manual_files');
+      const dDev = $('drawer_device_log');
+      const dDet = $('session_details_exp');
+      if (dGate) dGate.open = !!S.clipGateScore;
+      if (dFiles) dFiles.open = false;
+      if (dDev) dDev.open = false;
+      if (dDet) dDet.open = false;
+
+      if (S.view === 'passfail') switchModernView('lab', 'passfail');
+      else if (S.view === 'study') switchModernView('lab', S.labTab === 'calibration' ? 'calibration' : 'study');
+      else if (S.view === 'analyze' || S.view === 'runs') switchModernView('sessions');
+      else if (S.view === 'tester') { switchModernView('capture'); openPopTester(); }
+      else switchModernView('capture');
+    } else {
+      if (qrPanel && $('capture_qr_host')) $('capture_qr_host').appendChild(qrPanel);
+      if (harDeep && $('har_deep_host')) $('har_deep_host').appendChild(harDeep);
+      if (vStudy) delete vStudy.dataset.labMode;
+      if (canvas && vRuns) {
+        if (vPf) canvas.insertBefore(vPf, vRuns);
+        if (vStudy) canvas.insertBefore(vStudy, vRuns);
+        if (vTester) canvas.insertBefore(vTester, vRuns);
+        if (vAnalyze) canvas.insertBefore(vAnalyze, vRuns);
+      }
+      ['drawer_clip_gate', 'drawer_manual_files', 'drawer_device_log', 'session_details_exp'].forEach((id) => {
+        const el = $(id);
+        if (el) el.open = true;
+      });
+      const classicTarget = S.modernView === 'sessions'
+        ? 'analyze'
+        : (S.modernView === 'lab' ? (S.labTab === 'passfail' ? 'passfail' : 'study') : 'capture');
+      switchView(classicTarget);
+    }
+
+    if (S.currentA) renderOracle(S.currentA, S.currentB);
+    renderStatusStrip();
+    updateCaptureDrawerSummaries();
+
+    if (persist) {
+      try { S.settings = await api.saveSettings({ uiMode: m }); } catch (_) {}
+    }
+  }
+
+  function switchView(name, opts = {}) {
+    const autoLoad = opts.autoLoad !== false;
+    if (S.uiMode === 'modern') {
+      if (name === 'capture') return switchModernView('capture', null, { autoLoad });
+      if (name === 'analyze' || name === 'runs' || name === 'sessions') return switchModernView('sessions', null, { autoLoad });
+      if (name === 'study') return switchModernView('lab', 'study', { autoLoad });
+      if (name === 'passfail') return switchModernView('lab', 'passfail', { autoLoad });
+      if (name === 'calibration') return switchModernView('lab', 'calibration', { autoLoad });
+      if (name === 'tester') { openPopTester(); return; }
+    }
+
     S.view = name;
-    document.querySelectorAll('.nav-item').forEach((b) => {
+    document.querySelectorAll('#nav_classic .nav-item').forEach((b) => {
       b.classList.toggle('on', b.dataset.view === name);
     });
     document.querySelectorAll('.view').forEach((v) => {
@@ -141,14 +483,18 @@
     } else if (name === 'study') {
       loadStudyView();
     } else if (name === 'analyze') {
-      if (!S.currentA && S.runs.length) {
-        const preferred = S.runs[S.runs.length - 1];
-        if (preferred) {
-          $('sel_runA').value = preferred.label;
-          loadSelectedOracle();
+      if (autoLoad) {
+        if (!S.currentA && S.runs.length) {
+          const preferred = S.runs[S.runs.length - 1];
+          if (preferred) {
+            $('sel_runA').value = preferred.label;
+            loadSelectedOracle();
+          }
+        } else if (S.currentA) {
+          requestAnimationFrame(() => drawComparisonChart(S.currentA.comparison, S.currentB && S.currentB.comparison));
+        } else {
+          renderOracle(null, null);
         }
-      } else if (S.currentA) {
-        requestAnimationFrame(() => drawComparisonChart(S.currentA.comparison, S.currentB && S.currentB.comparison));
       }
     } else if (name === 'runs') {
       renderRunsTable();
@@ -198,6 +544,7 @@
     $('stat_ws').textContent = String(st.wsFrames || 0);
     $('stat_detect').textContent = String(st.detectEvents || 0);
     $('stat_mask').textContent = st.lastDetectMask || '—';
+    renderStatusStrip();
   }
 
   // ==================== CAMERA TESTER UI ====================
@@ -237,6 +584,11 @@
     const n = t.clientCount || 0;
     navBadge.hidden = n === 0;
     navBadge.textContent = String(n);
+    const topTesterBadge = $('top_tester_count');
+    if (topTesterBadge) {
+      topTesterBadge.hidden = n === 0;
+      topTesterBadge.textContent = String(n);
+    }
     clientsPill.className = `status-pill ${n > 0 ? 'tone-done' : 'tone-idle'}`;
     clientsPill.textContent = n === 1 ? '1 Connected' : `${n} Connected`;
 
@@ -293,6 +645,8 @@
       dot.className = 'dot busy';
       text.textContent = `Connecting to ${S.settings.ip}...`;
       badge.hidden = true;
+      renderStatusStrip();
+      updateCaptureDrawerSummaries();
       return;
     }
 
@@ -388,6 +742,8 @@
       dumpHint.textContent = d.has_dumper
         ? `Auto-dump active on ${model} (v${d.build_ver}). Arms ${armFrames}f on Start and pulls dump.bin + 5 bench + 3 delivered metrics on Stop & Analyze.`
         : 'Requires SpecterCam 2.9.40+ or DEV build for on-device NV12 dumps.';
+      renderStatusStrip();
+      updateCaptureDrawerSummaries();
       return;
     }
 
@@ -421,6 +777,8 @@
     armChk.checked = false;
     armChk.disabled = true;
     dumpHint.textContent = 'Connect a DEV build iPhone to enable automatic NV12 frame dumps.';
+    renderStatusStrip();
+    updateCaptureDrawerSummaries();
   }
 
   async function probePhone({ quiet = false } = {}) {
@@ -510,6 +868,7 @@
       lbl.textContent = 'Start Capture';
       $('clock_hint').textContent = 'Press Start Capture right before starting your session on the iPhone.';
     }
+    renderStatusStrip();
   }
 
   async function toggleCapture() {
@@ -540,7 +899,10 @@
         updateCaptureDeckUI();
         S.tHandle = setInterval(() => {
           S.tElapsed = performance.now() - S.tStart;
-          $('clock').textContent = fmtClock(S.tElapsed);
+          const clk = fmtClock(S.tElapsed);
+          $('clock').textContent = clk;
+          const capTxt = $('ss_cap_txt');
+          if (capTxt && S.capturing) capTxt.textContent = `Capturing · ${clk}`;
         }, 80);
         logActivity(`Live capture started on ${S.proxy.lanIp}:${S.proxy.port}`, 'ok');
       } catch (e) {
@@ -597,6 +959,7 @@
       setAttachment('pdf', null);
       $('f_notes').value = '';
       if ($('f_ineligible_reason')) $('f_ineligible_reason').value = '';
+      updateCaptureDrawerSummaries();
       await refreshRuns();
       if (S.activeStudyArm) {
         await loadStudyView({ studyId: S.activeStudyArm.studyId, quiet: true });
@@ -604,11 +967,12 @@
       }
 
       // Auto-open Oracle Analysis with the captured session immediately!
-      switchView('analyze');
+      switchView('analyze', { autoLoad: false });
       if ([...$('sel_runA').options].some((o) => o.value === res.row.label)) {
         $('sel_runA').value = res.row.label;
       }
       if (res.analysis) {
+        S.oracleLoadSeq++;
         renderOracle(res.analysis, null);
       } else {
         await loadSelectedOracle();
@@ -635,6 +999,7 @@
     document.querySelectorAll('#pick_verdict .vpill').forEach((b) => {
       b.classList.toggle('on', b.dataset.v === v);
     });
+    updateCaptureDrawerSummaries();
   }
 
   function setMask(m) {
@@ -678,6 +1043,8 @@
       $('pdf_sub').textContent = S.pdfPath ? `${fmtBytes(size)} · 11-check parser ready` : 'Optional · 11-check parser';
       $('clear_pdf').hidden = !S.pdfPath;
     }
+    updateCaptureDrawerSummaries();
+    renderStatusStrip();
   }
 
   function wireMiniDrop(zoneId, kind, filters) {
@@ -744,6 +1111,7 @@
       setAttachment('pdf', null);
       $('f_notes').value = '';
       if ($('f_ineligible_reason')) $('f_ineligible_reason').value = '';
+      updateCaptureDrawerSummaries();
       resetTimer();
       await refreshRuns();
       if (S.activeStudyArm) {
@@ -1218,6 +1586,7 @@
       `;
       window.StudioIcons.hydrateIcons(body);
       bindClipGateDrop();
+      updateCaptureDrawerSummaries();
       return;
     }
 
@@ -1268,6 +1637,8 @@
     const clr = $('btn_gate_clear');
     if (clr) clr.onclick = () => { S.clipGateScore = null; renderClipGate(null); };
     window.StudioIcons.hydrateIcons(body);
+    if (S.uiMode === 'modern' && $('drawer_clip_gate')) $('drawer_clip_gate').open = true;
+    updateCaptureDrawerSummaries();
   }
 
   function bindClipGateDrop() {
@@ -1352,8 +1723,15 @@
     const isSavedRun = Boolean(rA && rA.manifest && S.runs.some((r) => r.label === rA.label));
     const dv = rA && rA.delivered_video;
     const bundle = rA && rA.bundle;
+    const hasThumbs = Boolean(bundle && (bundle.portrait || bundle.selfie_photo));
 
-    if (!dv && !bundle && !isSavedRun) {
+    if (S.uiMode === 'modern') {
+      if (!dv && !hasThumbs) {
+        wrap.hidden = true;
+        wrap.innerHTML = '';
+        return;
+      }
+    } else if (!dv && !bundle && !isSavedRun) {
       wrap.hidden = true;
       wrap.innerHTML = '';
       return;
@@ -1382,8 +1760,7 @@
       </div>
     ` : '';
 
-    const videoMetricsHtml = dv ? `
-      ${bandBannerHtml}
+    const metricCardsHtml = dv && S.uiMode !== 'modern' ? `
       <div class="bundle-video-metrics">
         <div class="bvm-card">
           <span class="bvm-lbl">Luma Std (per-frame Y)</span>
@@ -1404,7 +1781,12 @@
           <span class="bvm-cmp num">${flg && flg.near_dup_text ? `Flagged [${esc(flgFile)}]: ${esc(flg.near_dup_text)}` : 'Flagged fixture: —'}</span>
         </div>
       </div>
-      ${dv.recommendation ? `<div style="margin-top:10px">${renderPhysicsRecHtml(dv.recommendation)}</div>` : ''}
+    ` : '';
+
+    const videoMetricsHtml = dv ? `
+      ${bandBannerHtml}
+      ${metricCardsHtml}
+      ${dv.recommendation ? `<div style="margin-top:${S.uiMode === 'modern' ? '0' : '10px'}">${renderPhysicsRecHtml(dv.recommendation)}</div>` : ''}
     ` : `
       <div class="pdf-empty-drop" id="ora_bundle_drop" tabindex="0" role="button">
         <div class="pdf-empty-left">
@@ -1431,6 +1813,7 @@
     `;
     };
 
+    const showThumbs = S.uiMode === 'modern' ? hasThumbs : Boolean(dv || hasThumbs);
     wrap.innerHTML = `
       <div class="bundle-panel" id="ora_bundle_panel">
         <div class="bundle-head">
@@ -1442,9 +1825,9 @@
           </div>
           ${isSavedRun ? `<button class="btn btn-sm" id="btn_bundle_add_more" type="button"><span data-icon="upload" data-size="13"></span><span>Add / Replace Files</span></button>` : ''}
         </div>
-        <div class="${(dv || (bundle && (bundle.portrait || bundle.selfie_photo))) ? 'bundle-grid' : ''}">
+        <div class="${showThumbs ? 'bundle-grid' : ''}">
           <div>${videoMetricsHtml}</div>
-          ${(dv || (bundle && (bundle.portrait || bundle.selfie_photo))) ? `
+          ${showThumbs ? `
             <div class="bundle-thumbs">
               ${thumbHtml('Portrait', bundle && bundle.portrait)}
               ${thumbHtml('SelfiePhoto', bundle && bundle.selfie_photo)}
@@ -1517,13 +1900,24 @@
 
   function renderVendorPdfSection(rA) {
     const wrap = $('oracle_pdf_wrap');
+    const detailSlot = $('session_details_pdf_slot');
     const isSavedRun = Boolean(rA && rA.manifest && S.runs.some((r) => r.label === rA.label));
     const pdf = rA && rA.pdf;
 
-    if (!pdf && !isSavedRun) {
-      wrap.hidden = true;
-      wrap.innerHTML = '';
-      return;
+    if (S.uiMode === 'modern') {
+      if (!pdf) {
+        wrap.hidden = true;
+        wrap.innerHTML = '';
+        if (detailSlot) { detailSlot.hidden = true; detailSlot.innerHTML = ''; }
+        return;
+      }
+    } else {
+      if (detailSlot) { detailSlot.hidden = true; detailSlot.innerHTML = ''; }
+      if (!pdf && !isSavedRun) {
+        wrap.hidden = true;
+        wrap.innerHTML = '';
+        return;
+      }
     }
     wrap.hidden = false;
 
@@ -1609,7 +2003,7 @@
       </div>
     ` : '';
 
-    wrap.innerHTML = `
+    const fullPdfHtml = `
       <div class="pdf-panel" id="ora_pdf_panel">
         <div class="liveness-hero ${livTone}">
           <div class="lh-main">
@@ -1660,37 +2054,411 @@
         ${attemptsHtml}
       </div>
     `;
-    window.StudioIcons.hydrateIcons(wrap);
+
+    if (S.uiMode === 'modern' && detailSlot) {
+      wrap.innerHTML = `
+        <div class="pdf-compact-card">
+          <div class="lh-main">
+            <span class="liveness-badge ${livTone}" style="padding:5px 10px;font-size:12px">
+              <span data-icon="${livTone === 'pass' ? 'checkCircle' : 'alert'}" data-size="14"></span>
+              <span>Liveness: ${esc(liv.status)}</span>
+            </span>
+            <div class="lh-copy">
+              <b style="font-size:13px">${esc(sum.score_text)} Checks Passed</b> ${matchBadge} ${expiredBadge}
+              <div style="font-size:11.5px;color:var(--ink-3)">${esc(pdf.file || 'vendor_report.pdf')}${attempts.length > 1 ? ` · ${attempts.length} attempts in report` : ''}</div>
+            </div>
+          </div>
+          <div class="shc-actions">
+            <button class="btn btn-compact" id="btn_pdf_expand_checks" type="button">View 11 Checks</button>
+          </div>
+        </div>
+      `;
+      detailSlot.hidden = false;
+      detailSlot.innerHTML = fullPdfHtml;
+      window.StudioIcons.hydrateIcons(wrap);
+      window.StudioIcons.hydrateIcons(detailSlot);
+      const expBtn = $('btn_pdf_expand_checks');
+      if (expBtn) {
+        expBtn.onclick = () => {
+          const det = $('session_details_exp');
+          if (det) det.open = true;
+          detailSlot.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        };
+      }
+    } else {
+      wrap.innerHTML = fullPdfHtml;
+      window.StudioIcons.hydrateIcons(wrap);
+    }
 
     if (isSavedRun) {
       const pnl = $('ora_pdf_panel');
-      pnl.ondragover = (e) => { e.preventDefault(); pnl.style.borderColor = 'var(--accent)'; };
-      pnl.ondragleave = () => { pnl.style.borderColor = ''; };
-      pnl.ondrop = (e) => {
-        e.preventDefault();
-        pnl.style.borderColor = '';
-        const file = e.dataTransfer.files[0];
-        if (!file) return;
-        const fp = api.pathForFile(file);
-        if (fp) attachVendorPdfFlow(rA.label, fp);
-      };
+      if (pnl) {
+        pnl.ondragover = (e) => { e.preventDefault(); pnl.style.borderColor = 'var(--accent)'; };
+        pnl.ondragleave = () => { pnl.style.borderColor = ''; };
+        pnl.ondrop = (e) => {
+          e.preventDefault();
+          pnl.style.borderColor = '';
+          const file = e.dataTransfer.files[0];
+          if (!file) return;
+          const fp = api.pathForFile(file);
+          if (fp) attachVendorPdfFlow(rA.label, fp);
+        };
+      }
     }
   }
 
+  function renderSessionHeadline(rA) {
+    const card = $('session_headline_card');
+    if (!card) return;
+    if (S.uiMode !== 'modern' || !rA) {
+      card.hidden = true;
+      card.innerHTML = '';
+      return;
+    }
+    card.hidden = false;
+
+    const runRow = S.runs.find((r) => r.label === rA.label) || null;
+    const isSavedRun = Boolean(runRow);
+    const m = rA.manifest || runRow || {};
+    const dv = rA.delivered_video || null;
+    const har = rA.har || null;
+    const pdf = rA.pdf || null;
+
+    const verdict = m.verdict || (pdf && pdf.liveness && pdf.liveness.status) || 'Session';
+    const isCbDenied = m.ineligible_reason === 'callback_access_denied';
+    const isDocExp = m.ineligible_reason === 'document_expired' || m.doc_expired_only === 'yes' || (m.doc_expired_only !== 'no' && Boolean(pdf && pdf.is_document_expired));
+    const eligHtml = (!isSavedRun && !rA.manifest)
+      ? ''
+      : (isCbDenied
+        ? '<span class="excluded-pill">Excluded · Callback Denied</span>'
+        : (isDocExp ? '<span class="excluded-pill">Excluded · Doc Expired</span>' : '<span class="badge-st badge-pass">Eligible</span>'));
+
+    const subBits = [];
+    if (m.timestamp) subBits.push(m.timestamp);
+    if (m.build_ver && m.build_ver !== '-') subBits.push(`v${m.build_ver} (${m.engine_mode || 'KEYED'})`);
+    if (m.study_arm && m.study_arm !== '-') subBits.push(`Arm: ${m.study_arm}`);
+    if (rA.runFolder) subBits.push(`runs/${rA.runFolder}/`);
+
+    const acc = (dv && dv.accepted_ref) || (rA.fixture_refs && rA.fixture_refs.accepted) || (S.fixtureRefs && S.fixtureRefs.accepted) || null;
+    const stdVal = dv && isNum(dv.luma_std) ? dv.luma_std : parseFiniteNum(m.vid_luma_std);
+    const hasVideoNums = stdVal !== null;
+
+    let kpisHtml = '';
+    if (hasVideoNums) {
+      const diff = dv && isNum(dv.frame_diff_mean) ? dv.frame_diff_mean : parseFiniteNum(m.vid_frame_diff);
+      const dupPct = dv && isNum(dv.near_dup_pct) ? dv.near_dup_pct : parseFiniteNum(m.vid_near_dup_pct);
+      const dupTxt = (dv && dv.near_dup_text) || (m.vid_near_dup_text && m.vid_near_dup_text !== '-' ? m.vid_near_dup_text : (dupPct !== null ? `${dupPct.toFixed(2)}%` : '—'));
+      const stdColor = stdVal < 1.4 ? 'var(--bad)' : 'var(--ok)';
+      const dupColor = dupPct === null ? 'var(--ink)' : (dupPct > 2.0 ? 'var(--bad)' : 'var(--ok)');
+      kpisHtml = `
+        <div class="shc-kpi">
+          <span>Luma Std (delivered)</span>
+          <b class="num" style="color:${stdColor}">${stdVal.toFixed(3)}</b>
+          <small class="num">${acc && isNum(acc.luma_std) ? `Accepted ref: ${acc.luma_std.toFixed(3)}` : 'Gate: ≥ 1.400'}</small>
+        </div>
+        <div class="shc-kpi">
+          <span>Frame-Diff Mean</span>
+          <b class="num">${diff !== null ? diff.toFixed(3) : '—'}</b>
+          <small class="num">${acc && isNum(acc.frame_diff_mean) ? `Accepted ref: ${acc.frame_diff_mean.toFixed(3)}` : 'Native Y plane'}</small>
+        </div>
+        <div class="shc-kpi">
+          <span>Near-Duplicates</span>
+          <b class="num" style="color:${dupColor}">${esc(dupTxt)}</b>
+          <small class="num">${acc && acc.near_dup_text ? `Accepted ref: ${esc(acc.near_dup_text)}` : 'Gate: ≤ 2.00%'}</small>
+        </div>
+      `;
+    } else if (!har && rA.bench && rA.oracle) {
+      const b1 = rA.bench.bench1 || null;
+      const b3 = rA.comparison && isNum(rA.comparison.ours_post_b3) ? rA.comparison.ours_post_b3.toFixed(3) : '—';
+      const framesTxt = b1 && b1.frames != null ? `${b1.frames}f ${b1.w || ''}×${b1.h || ''}`.trim() : 'NV12 Dump';
+      kpisHtml = `
+        <div class="shc-kpi">
+          <span>Oracle Bench Verdict</span>
+          <b class="num">${esc(rA.oracle.headline || 'Analyzed')}</b>
+          <small class="num">${esc(rA.oracle.tone === 'pass' ? 'Within sensor band' : 'Check Technical Details')}</small>
+        </div>
+        <div class="shc-kpi">
+          <span>Post-VP8 Grain (b3)</span>
+          <b class="num">${esc(b3)}</b>
+          <small class="num">${rA.comparison && isNum(rA.comparison.post_b3_ratio) ? `${rA.comparison.post_b3_ratio.toFixed(2)}× sensor` : 'Pre/Post VP8 bench'}</small>
+        </div>
+        <div class="shc-kpi">
+          <span>Captured Frames</span>
+          <b class="num">${esc(framesTxt)}</b>
+          <small class="num">Expanded in Technical Details</small>
+        </div>
+      `;
+    } else if (!har && pdf) {
+      const liv = pdf.liveness || { status: 'UNKNOWN' };
+      const sum = pdf.summary || { score_text: '0 / 11' };
+      const attCnt = Array.isArray(pdf.attempts) ? pdf.attempts.length : 1;
+      kpisHtml = `
+        <div class="shc-kpi">
+          <span>Liveness Check</span>
+          <b class="num" style="color:${liv.status === 'PASS' ? 'var(--ok)' : 'var(--bad)'}">${esc(liv.status)}</b>
+          <small class="num">${esc(liv.raw_status || liv.raw_name || 'Primary check')}</small>
+        </div>
+        <div class="shc-kpi">
+          <span>11-Check Score</span>
+          <b class="num">${esc(sum.score_text)}</b>
+          <small class="num">${esc(pdf.file || 'vendor_report.pdf')}</small>
+        </div>
+        <div class="shc-kpi">
+          <span>Report Attempts</span>
+          <b class="num">${attCnt}</b>
+          <small class="num">Full table in Technical Details</small>
+        </div>
+      `;
+    } else {
+      const reqs = har ? (har.entry_count || 0) : 0;
+      const ws = har ? (har.ws_frame_count || 0) : 0;
+      const detFrames = har && har.detect_summary ? (har.detect_summary.total_frames || 0) : 0;
+      const durMatch = String(m.notes || '').match(/^\[([0-9.]+s)\]/);
+      const benchFrames = rA.bench && rA.bench.bench1 && rA.bench.bench1.frames != null ? `${rA.bench.bench1.frames}f NV12` : 'General';
+      const thirdVal = detFrames > 0 ? `${detFrames} detect` : (durMatch ? durMatch[1] : benchFrames);
+      const thirdSub = detFrames > 0 ? 'Verification socket detected' : (har ? (har.file || 'capture.har') : 'No video or HAR attached');
+      kpisHtml = `
+        <div class="shc-kpi">
+          <span>HTTP / HTTPS Requests</span>
+          <b class="num">${reqs}</b>
+          <small class="num">${har ? 'Captured in HAR' : 'No HAR recorded'}</small>
+        </div>
+        <div class="shc-kpi">
+          <span>WebSocket Frames</span>
+          <b class="num">${ws}</b>
+          <small class="num">${detFrames > 0 ? `${detFrames} detect events` : 'General traffic'}</small>
+        </div>
+        <div class="shc-kpi">
+          <span>Session Summary</span>
+          <b class="num">${esc(thirdVal)}</b>
+          <small class="num">${esc(thirdSub)}</small>
+        </div>
+      `;
+    }
+
+    const cmpRunOpts = isSavedRun && S.runs.length > 1
+      ? `<select class="inp sel sel-sm" id="shc_cmp_sel" title="Compare against another saved session" style="max-width:165px">
+          <option value="">Compare with...</option>
+          ${S.runs.slice().reverse().filter((r) => r.label !== rA.label).map((r) =>
+            `<option value="${esc(r.label)}"${S.currentB && S.currentB.label === r.label ? ' selected' : ''}>${esc(r.label)} (${esc(r.verdict)})</option>`
+          ).join('')}
+        </select>`
+      : '';
+
+    card.innerHTML = `
+      <div class="shc-top">
+        <div>
+          <div class="shc-title-row">
+            <h2>${esc(rA.label || 'Session')}</h2>
+            <span class="badge-st ${verdictBadgeClass(verdict)}">${esc(verdict)}</span>
+            ${eligHtml}
+          </div>
+          <div class="shc-sub num">${esc(subBits.join(' · ') || 'Ad-hoc inspected file')}</div>
+        </div>
+        <div class="shc-actions">
+          ${cmpRunOpts}
+          ${(isSavedRun || rA.runDir) ? `<button class="btn btn-compact" id="btn_shc_folder" type="button">Open Folder</button>` : ''}
+          ${isSavedRun ? `<button class="btn btn-compact" id="btn_shc_attach" type="button" title="Attach LivenessVideo, Vendor PDF, Portrait, or SelfiePhoto (or drop files onto this card)">Attach Video / PDF</button>` : ''}
+          ${isSavedRun ? `<button class="btn btn-compact" id="btn_shc_edit" type="button">Edit / Notes</button>` : ''}
+        </div>
+      </div>
+      <div class="shc-kpis">${kpisHtml}</div>
+    `;
+
+    const cmpSel = $('shc_cmp_sel');
+    if (cmpSel) {
+      cmpSel.onchange = async () => {
+        $('sel_runB').value = cmpSel.value;
+        await loadSelectedOracle();
+        if (cmpSel.value && $('session_details_exp')) $('session_details_exp').open = true;
+      };
+    }
+    const fBtn = $('btn_shc_folder');
+    if (fBtn) fBtn.onclick = () => api.openRunFolder(rA.label);
+    const aBtn = $('btn_shc_attach');
+    if (aBtn) aBtn.onclick = () => attachBundleFlow(rA.label);
+    const eBtn = $('btn_shc_edit');
+    if (eBtn) eBtn.onclick = () => openDrawer(rA.label);
+    if (isSavedRun) {
+      card.ondragover = (e) => { e.preventDefault(); card.style.borderColor = 'var(--accent)'; };
+      card.ondragleave = () => { card.style.borderColor = ''; };
+      card.ondrop = (e) => {
+        e.preventDefault();
+        card.style.borderColor = '';
+        const paths = [...e.dataTransfer.files].map((f) => api.pathForFile(f)).filter(Boolean);
+        if (paths.length) attachBundleFlow(rA.label, paths);
+      };
+    } else {
+      card.ondragover = null;
+      card.ondragleave = null;
+      card.ondrop = null;
+    }
+  }
+
+  function renderSessionRawManifest(rA) {
+    const slot = $('session_raw_manifest');
+    if (!slot) return;
+    const runRow = rA ? S.runs.find((r) => r.label === rA.label) : null;
+    const m = (rA && rA.manifest) || runRow || null;
+    if (S.uiMode !== 'modern' || !m) {
+      slot.hidden = true;
+      slot.innerHTML = '';
+      return;
+    }
+    slot.hidden = false;
+    const arts = (runRow && runRow.artifacts) || {};
+    const curProf = (rA.bench && rA.bench.vp8_profile) || m.vp8_profile || 'ingest';
+    const srcName = m.source_path && m.source_path !== '-' && m.source_path !== 'none'
+      ? m.source_path.split('/').pop()
+      : (m.clip_name || '—');
+    const shaShort = m.source_sha1 && m.source_sha1 !== '-' && m.source_sha1 !== 'none'
+      ? m.source_sha1.slice(0, 12)
+      : (m.clip_sha8 || '—');
+
+    const physChips = PHYS_META.map((p) => {
+      const v = m[p.key];
+      const on = v && v !== '0' && v !== '-' && v !== 'def';
+      return `<span class="flag-chip${on ? ' on' : ''}">${p.label}: ${on ? `L${esc(v)}` : 'OFF'}</span>`;
+    }).join('');
+    const gNum = parseDeviceGrain(m.grain);
+    const grainChip = `<span class="flag-chip${gNum > 0 ? ' on' : ''}">Grain: ${esc(gNum !== null ? fmtGrain(gNum) : (m.grain || '—'))}</span>`;
+
+    slot.innerHTML = `
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Manifest, Device Flags &amp; Source</h2>
+            <p class="panel-sub num">${esc(rA.runFolder ? `runs/${rA.runFolder}/` : (m.label || ''))}</p>
+          </div>
+          ${runRow && arts.bin ? `
+            <div class="seg-group" id="shc_vp8_prof" title="Re-run VP8 roundtrip profile">
+              <button class="seg-btn${curProf === 'ingest' ? ' on' : ''}" type="button" data-shc-prof="ingest">Ingest 480×640@30</button>
+              <button class="seg-btn${curProf === 'legacy' ? ' on' : ''}" type="button" data-shc-prof="legacy">Legacy 640×480@15</button>
+            </div>
+          ` : ''}
+        </div>
+        <div class="kv-grid">
+          <div class="kv-box"><span>Build &amp; Engine</span><b class="num">v${esc(m.build_ver || '—')} · ${esc(m.engine_mode || '—')} (${esc(m.engine_text_sha8 || '—')})</b></div>
+          <div class="kv-box"><span>Active Source</span><b class="num" title="${esc(m.source_path || '')}">${esc(m.source_mode && m.source_mode !== '-' ? `${m.source_mode} · ` : '')}${esc(srcName)} (${esc(shaShort)})</b></div>
+          <div class="kv-box"><span>Study / Arm</span><b class="num">${esc(m.study_id && m.study_id !== '-' ? `${m.study_id} / ${m.study_arm || '—'}` : 'None')}</b></div>
+          <div class="kv-box"><span>Notes</span><b>${esc(m.notes || '—')}</b></div>
+          <div class="kv-box" style="grid-column:1/-1"><span>Camera Physics &amp; Grain</span><div class="dev-flags" style="margin-top:6px">${physChips}${grainChip}</div></div>
+        </div>
+      </div>
+    `;
+    slot.querySelectorAll('[data-shc-prof]').forEach((b) => {
+      b.onclick = async () => {
+        const prof = b.dataset.shcProf;
+        const dismiss = toast(`Re-running VP8 Oracle (${prof === 'ingest' ? '480×640@30' : '640×480@15'})...`, { ms: 15000 });
+        const r = await api.reanalyzeProfile(rA.label, prof);
+        dismiss();
+        if (!r.ok) return toast(r.error || 'Could not re-analyze profile.', { tone: 'bad' });
+        await refreshRuns();
+        renderOracle(r.analysis, S.currentB);
+        toast(`Switched VP8 profile to ${prof}`, { tone: 'ok' });
+      };
+    });
+  }
+
+  function renderSessionsRail() {
+    const list = $('sessions_list');
+    if (!list) return;
+    const q = (S.sessQuery || '').toLowerCase().trim();
+    const filtered = S.runs.slice().reverse().filter((r) => {
+      const isExcl = Boolean(r.ineligible_reason || r.doc_expired_only === 'yes');
+      if (S.sessFilter === 'EXCL') {
+        if (!isExcl) return false;
+      } else if (S.sessFilter !== 'ALL') {
+        if (r.verdict !== S.sessFilter) return false;
+      }
+      if (q) {
+        const hay = `${r.label} ${r.build_ver} ${r.notes} ${r.study_arm || ''} ${r.source_path || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (!filtered.length) {
+      list.innerHTML = `<div class="field-hint" style="padding:12px;text-align:center">No sessions match.</div>`;
+      return;
+    }
+
+    const activeLabel = S.currentA ? S.currentA.label : '';
+    list.innerHTML = filtered.map((r) => {
+      const isExcl = Boolean(r.ineligible_reason || r.doc_expired_only === 'yes');
+      const arts = [];
+      if (r.artifacts && r.artifacts.har) arts.push('HAR');
+      if (r.artifacts && r.artifacts.video) arts.push('VID');
+      if (r.artifacts && r.artifacts.pdf) arts.push('PDF');
+      if (r.artifacts && r.artifacts.bin) arts.push('BIN');
+      const rightMeta = r.vid_luma_std && r.vid_luma_std !== '-'
+        ? `std ${r.vid_luma_std}`
+        : (arts.join('·') || 'log');
+      const badgeHtml = isExcl
+        ? '<span class="excluded-pill">Excl</span>'
+        : `<span class="badge-st ${verdictBadgeClass(r.verdict)}">${esc(r.verdict)}</span>`;
+      return `
+        <button class="sess-item${activeLabel === r.label ? ' on' : ''}" type="button" data-sess-label="${esc(r.label)}">
+          <div class="sess-item-top">
+            <span class="sess-item-name num" title="${esc(r.label)}">${esc(r.label)}</span>
+            ${badgeHtml}
+          </div>
+          <div class="sess-item-sub num">
+            <span>${esc((r.timestamp || '').slice(5, 16) || r.build_ver || '')}</span>
+            <span>${esc(rightMeta)}</span>
+          </div>
+        </button>
+      `;
+    }).join('');
+
+    list.querySelectorAll('[data-sess-label]').forEach((btn) => {
+      btn.onclick = () => {
+        const lbl = btn.dataset.sessLabel;
+        $('sel_runA').value = lbl;
+        $('sel_runB').value = '';
+        loadSelectedOracle();
+      };
+    });
+  }
+
   function renderOracle(rA, rB) {
+    const prevLabel = S.currentA ? S.currentA.label : null;
     S.currentA = rA || null;
     S.currentB = rB || null;
     const hasBench = !!(rA && rA.bench && rA.oracle);
     const hasHar = !!(rA && rA.har);
     const hasPdf = !!(rA && rA.pdf);
     const hasVideo = !!(rA && rA.delivered_video);
+    const hasManifest = !!(rA && (rA.manifest || S.runs.some((r) => r.label === rA.label)));
 
     renderRunFolderBar(rA);
+    renderSessionHeadline(rA);
     renderBackendBundleSection(rA);
     renderVendorPdfSection(rA);
+    renderSessionRawManifest(rA);
 
-    $('analyze_empty').hidden = hasBench || hasHar || hasPdf || hasVideo || !!(rA && rA.manifest);
+    $('analyze_empty').hidden = hasBench || hasHar || hasPdf || hasVideo || hasManifest;
     $('oracle_bench_wrap').hidden = !hasBench;
+    const harSlot = $('session_details_har_slot');
+    if (harSlot) harSlot.hidden = !hasHar;
+
+    const detExp = $('session_details_exp');
+    const detMeta = $('session_details_meta');
+    if (detExp) {
+      const hasAnyDetail = hasBench || hasHar || hasPdf || hasManifest;
+      detExp.hidden = S.uiMode === 'modern' && !hasAnyDetail;
+      if (S.uiMode === 'modern' && rA && rA.label !== prevLabel) {
+        detExp.open = Boolean(hasBench && !hasVideo && !hasHar && !hasPdf);
+      }
+      if (detMeta) {
+        const parts = [];
+        if (hasBench) parts.push(`Bench (${rA.oracle.headline})`);
+        if (hasHar) parts.push('Detect · Constraints · SDP');
+        if (hasPdf) parts.push('11-check PDF');
+        if (hasManifest) parts.push('Manifest & Flags');
+        detMeta.textContent = parts.join(' · ') || 'No deep artifacts';
+      }
+    }
 
     if (hasBench) {
       const o = rA.oracle;
@@ -1768,35 +2536,43 @@
     }
 
     renderHarSection(rA && rA.har);
+    renderSessionsRail();
+    renderStatusStrip();
   }
 
   async function loadSelectedOracle() {
     const a = $('sel_runA').value;
     const b = $('sel_runB').value;
     if (!a) return;
+    const seq = ++S.oracleLoadSeq;
     const rA = await api.analyzeRun(a);
     const rB = b ? await api.analyzeRun(b) : null;
+    if (seq !== S.oracleLoadSeq) return;
     renderOracle(rA, rB);
   }
 
   async function loadSampleBaseline() {
+    const seq = ++S.oracleLoadSeq;
     const res = await api.loadBaseline();
+    if (seq !== S.oracleLoadSeq) return;
     if (!res.ok) return toast(res.error || 'Baseline unavailable', { tone: 'bad' });
     renderOracle(res, null);
     toast('Loaded real iPhone 11 sensor baseline', { tone: 'ok' });
   }
 
   async function quickInspectFile(filePath) {
+    const seq = ++S.oracleLoadSeq;
     const dismiss = toast(`Analyzing ${filePath.split(/[/\\]/).pop()}...`, { ms: 10000 });
     const res = await api.importQuickAnalyze(filePath);
     dismiss();
+    if (seq !== S.oracleLoadSeq) return;
     if (!res.ok) return toast(res.error || 'Could not inspect file.', { tone: 'bad' });
     renderOracle(res, null);
     toast(`Loaded ${res.label}`, { tone: 'ok' });
   }
 
   function openRunInAnalyze(label, compareLabel = '') {
-    switchView('analyze');
+    switchView('analyze', { autoLoad: false });
     if ([...$('sel_runA').options].some((o) => o.value === label)) {
       $('sel_runA').value = label;
     }
@@ -2312,6 +3088,8 @@
     const d = await api.listRuns();
     S.runs = d.rows || [];
     $('nav_run_count').textContent = String(S.runs.length);
+    const mRunCnt = $('mnav_run_count');
+    if (mRunCnt) mRunCnt.textContent = String(S.runs.length);
 
     const selA = $('sel_runA');
     const selB = $('sel_runB');
@@ -2334,6 +3112,7 @@
     }
     updateCompareBtn();
     renderRunsTable();
+    renderSessionsRail();
   }
 
   // ==================== STUDY & DELIVERED CALIBRATION VIEW ====================
@@ -2341,15 +3120,18 @@
   const BENCH_PRIOR_FL = [0, 1.120, 2.630, 4.050];
 
   function updateStudyNavBadge() {
-    const el = $('nav_study_prog');
-    if (!el) return;
+    const els = [$('nav_study_prog'), $('mnav_study_prog')].filter(Boolean);
+    if (!els.length) return;
     if (!S.studySummary || !S.studySummary.progress) {
-      el.hidden = true;
+      els.forEach((el) => { el.hidden = true; });
       return;
     }
     const p = S.studySummary.progress;
-    el.hidden = false;
-    el.textContent = `${p.eligible_n}/${p.target_n}`;
+    const txt = `${p.eligible_n}/${p.target_n}`;
+    els.forEach((el) => {
+      el.hidden = false;
+      el.textContent = txt;
+    });
   }
 
   function nextLabelForArm(armId) {
@@ -2367,6 +3149,7 @@
     if (!S.activeStudyArm) {
       el.hidden = true;
       el.innerHTML = '';
+      renderStatusStrip();
       return;
     }
     const a = S.activeStudyArm;
@@ -2402,6 +3185,7 @@
       S.activeStudyArm = null;
       renderActiveStudyBanner();
     };
+    renderStatusStrip();
   }
 
   function startStudyArmLoop(studyId, armId) {
@@ -2419,7 +3203,7 @@
       physicsLevels: arm.physics_levels,
       grain: arm.grain !== undefined ? arm.grain : 1,
     };
-    $('f_label').value = nextLabelForArm(arm.id);
+    syncRunLabel(nextLabelForArm(arm.id));
     renderActiveStudyBanner();
     switchView('capture');
     logActivity(`Study arm active: ${arm.name} (${arm.eligible_n}/${arm.target_n}) · target physics ${compactLevels(arm.physics_levels)}`, 'ok');
@@ -2431,7 +3215,7 @@
     if (S.studySummary.study.id !== S.activeStudyArm.studyId) return;
     const arm = (S.studySummary.arms || []).find((x) => x.id === S.activeStudyArm.armId);
     if (!arm) return;
-    $('f_label').value = nextLabelForArm(arm.id);
+    syncRunLabel(nextLabelForArm(arm.id));
     renderActiveStudyBanner();
     if (arm.complete) {
       toast(`Arm "${arm.name}" reached ${arm.eligible_n}/${arm.target_n} eligible sessions (${arm.wilson.text})!`, {
@@ -2780,6 +3564,7 @@
 
   // ==================== SETTINGS MODAL ====================
   function openSettings() {
+    if ($('profile_menu')) $('profile_menu').hidden = true;
     $('s_ip').value = S.settings.ip || '';
     $('s_key').value = S.settings.sshKey || '';
     $('s_port').value = String(S.settings.proxyPort || 8888);
@@ -2789,6 +3574,8 @@
     $('s_export_dir').value = S.settings.exportDir || '';
     if ($('s_fix_accepted')) $('s_fix_accepted').value = S.settings.acceptedFixturePath || '';
     if ($('s_fix_flagged')) $('s_fix_flagged').value = S.settings.flaggedFixturePath || '';
+    if ($('s_ui_mode')) $('s_ui_mode').value = S.uiMode || 'modern';
+    if ($('s_profile_override')) $('s_profile_override').value = S.profileOverride || 'auto';
     const fixSum = $('modal_fixture_summary');
     if (fixSum && S.fixtureRefs) {
       const a = S.fixtureRefs.accepted;
@@ -2821,10 +3608,18 @@
       exportDir: $('s_export_dir').value.trim(),
       acceptedFixturePath: $('s_fix_accepted') ? $('s_fix_accepted').value.trim() : '',
       flaggedFixturePath: $('s_fix_flagged') ? $('s_fix_flagged').value.trim() : '',
+      uiMode: $('s_ui_mode') ? $('s_ui_mode').value : S.uiMode,
+      profileOverride: $('s_profile_override') ? $('s_profile_override').value : S.profileOverride,
     };
     S.settings = await api.saveSettings(next);
     S.fixtureRefs = await api.getFixtureRefs().catch(() => S.fixtureRefs);
     setVp8Profile(S.settings.vp8Profile === 'legacy' ? 'legacy' : 'ingest');
+    if (next.profileOverride !== S.profileOverride) {
+      await setProfileOverride(next.profileOverride, { persist: false });
+    }
+    if (next.uiMode !== S.uiMode) {
+      await applyUiMode(next.uiMode, { persist: false });
+    }
     closeSettings();
     const st = await api.proxyStatus();
     renderProxyUI(st);
@@ -2966,9 +3761,99 @@
   }
 
   function bindEvents() {
-    document.querySelectorAll('.nav-item').forEach((btn) => {
+    document.querySelectorAll('#nav_classic .nav-item').forEach((btn) => {
       btn.onclick = () => switchView(btn.dataset.view);
     });
+    document.querySelectorAll('#nav_modern .nav-item').forEach((btn) => {
+      btn.onclick = () => switchModernView(btn.dataset.mview);
+    });
+    document.querySelectorAll('#lab_subtab_bar .lab-tab').forEach((btn) => {
+      btn.onclick = () => switchLabTab(btn.dataset.labTab);
+    });
+    if ($('btn_toggle_ui_mode')) {
+      $('btn_toggle_ui_mode').onclick = () => applyUiMode(S.uiMode === 'modern' ? 'classic' : 'modern', { persist: true });
+    }
+
+    // Modern top-bar popovers (Phone Setup QR & Camera Tester)
+    if ($('btn_pop_qr')) $('btn_pop_qr').onclick = openPopQr;
+    if ($('btn_close_pop_qr')) $('btn_close_pop_qr').onclick = closePopQr;
+    if ($('pop_qr_scrim')) $('pop_qr_scrim').onclick = (e) => { if (e.target === $('pop_qr_scrim')) closePopQr(); };
+    if ($('btn_pop_tester')) $('btn_pop_tester').onclick = openPopTester;
+    if ($('btn_close_pop_tester')) $('btn_close_pop_tester').onclick = closePopTester;
+    if ($('pop_tester_scrim')) $('pop_tester_scrim').onclick = (e) => { if (e.target === $('pop_tester_scrim')) closePopTester(); };
+
+    // Persistent Status Strip interactive controls
+    if ($('ss_device')) {
+      $('ss_device').onclick = () => {
+        if (S.settings.ip) probePhone({ quiet: false });
+        else openSettings();
+      };
+    }
+    if ($('ss_physics')) {
+      $('ss_physics').onclick = () => {
+        if (S.uiMode === 'modern') {
+          switchModernView('capture');
+          const d = $('drawer_device_log');
+          if (d) d.open = true;
+        }
+      };
+    }
+    if ($('ss_arm')) $('ss_arm').onclick = () => switchModernView('lab', 'study');
+    if ($('ss_capture')) $('ss_capture').onclick = () => switchModernView('capture');
+    if ($('ss_profile')) {
+      $('ss_profile').onclick = (e) => {
+        e.stopPropagation();
+        const m = $('profile_menu');
+        if (m) m.hidden = !m.hidden;
+      };
+    }
+    document.querySelectorAll('#profile_menu .pm-opt').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        setProfileOverride(btn.dataset.profOpt, { persist: true });
+      };
+    });
+    document.addEventListener('click', (e) => {
+      const m = $('profile_menu');
+      if (m && !m.hidden && !e.target.closest('.ss-profile-wrap')) {
+        m.hidden = true;
+      }
+    });
+
+    // Bidirectional session name sync (Modern hero <-> drawer input)
+    if ($('f_label_quick')) $('f_label_quick').oninput = (e) => syncRunLabel(e.target.value);
+    if ($('f_label')) $('f_label').oninput = (e) => syncRunLabel(e.target.value);
+    if ($('f_ineligible_reason')) $('f_ineligible_reason').onchange = () => updateCaptureDrawerSummaries();
+
+    // Modern Sessions rail controls
+    if ($('sess_search')) {
+      $('sess_search').oninput = (e) => {
+        S.sessQuery = e.target.value;
+        renderSessionsRail();
+      };
+    }
+    document.querySelectorAll('#sess_filter_pills .fpill').forEach((b) => {
+      b.onclick = () => {
+        document.querySelectorAll('#sess_filter_pills .fpill').forEach((x) => x.classList.remove('on'));
+        b.classList.add('on');
+        S.sessFilter = b.dataset.sf;
+        renderSessionsRail();
+      };
+    });
+    if ($('btn_sess_export')) {
+      $('btn_sess_export').onclick = async () => {
+        const r = await api.exportFile('csv');
+        if (r.ok) toast('Exported CSV manifest', { tone: 'ok' });
+        else if (!r.canceled) toast(r.error || 'Export failed', { tone: 'bad' });
+      };
+    }
+    if ($('session_details_exp')) {
+      $('session_details_exp').addEventListener('toggle', () => {
+        if ($('session_details_exp').open && S.currentA && S.currentA.comparison) {
+          requestAnimationFrame(() => drawComparisonChart(S.currentA.comparison, S.currentB && S.currentB.comparison));
+        }
+      });
+    }
 
     $('btn_conn_pill').onclick = openSettings;
     $('btn_open_settings').onclick = openSettings;
@@ -3025,7 +3910,7 @@
       b.onclick = () => {
         document.querySelectorAll('[data-preset]').forEach((x) => x.classList.remove('on'));
         b.classList.add('on');
-        $('f_label').value = b.dataset.preset;
+        syncRunLabel(b.dataset.preset);
         setVerdict(b.dataset.verdict);
       };
     });
@@ -3061,6 +3946,7 @@
     dz.onclick = browseAnalyze;
     $('btn_browse_analyze').onclick = browseAnalyze;
     $('btn_empty_browse').onclick = browseAnalyze;
+    if ($('btn_sess_import')) $('btn_sess_import').onclick = browseAnalyze;
     dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('drag'); };
     dz.ondragleave = () => dz.classList.remove('drag');
     dz.ondrop = async (e) => {
@@ -3089,7 +3975,10 @@
     if ($('btn_gate_pick_clip')) $('btn_gate_pick_clip').onclick = () => scoreLocalClipFlow();
     if ($('btn_gate_score_device')) $('btn_gate_score_device').onclick = () => scoreDeviceClipFlow();
     if ($('f_arm_dump')) {
-      $('f_arm_dump').onchange = (e) => { S.armDumpUserChoice = !!e.target.checked; };
+      $('f_arm_dump').onchange = (e) => {
+        S.armDumpUserChoice = !!e.target.checked;
+        updateCaptureDrawerSummaries();
+      };
     }
     bindClipGateDrop();
 
@@ -3402,6 +4291,9 @@
       await refreshRuns();
       await loadStudyView({ quiet: true });
       if (S.view === 'passfail') loadPassFailView();
+      if (S.currentA && S.currentA.label === S.drawerLabel) {
+        await loadSelectedOracle();
+      }
       openDrawer(S.drawerLabel);
     };
     $('btn_drawer_delete').onclick = async () => {
@@ -3413,6 +4305,19 @@
       toast(`Deleted "${target}"`, { tone: 'ok' });
       await refreshRuns();
       await loadStudyView({ quiet: true });
+      if (S.currentA && S.currentA.label === target) {
+        S.currentA = null;
+        if (S.runs.length) {
+          $('sel_runA').value = S.runs[S.runs.length - 1].label;
+          await loadSelectedOracle();
+        } else {
+          renderOracle(null, null);
+        }
+      } else if (S.currentB && S.currentB.label === target) {
+        S.currentB = null;
+        $('sel_runB').value = '';
+        renderOracle(S.currentA, null);
+      }
     };
 
     // Auto-updater
@@ -3435,7 +4340,10 @@
         e.preventDefault();
         openSettings();
       } else if (e.key === 'Escape') {
-        if (!$('settings_scrim').hidden) closeSettings();
+        if ($('profile_menu') && !$('profile_menu').hidden) $('profile_menu').hidden = true;
+        else if ($('pop_qr_scrim') && !$('pop_qr_scrim').hidden) closePopQr();
+        else if ($('pop_tester_scrim') && !$('pop_tester_scrim').hidden) closePopTester();
+        else if (!$('settings_scrim').hidden) closeSettings();
         else if (!$('run_drawer').hidden) closeDrawer();
       }
     });
@@ -3449,6 +4357,14 @@
 
   window.__studioApp = {
     switchView,
+    applyUiMode,
+    switchModernView,
+    switchLabTab,
+    setProfileOverride,
+    openPopQr,
+    closePopQr,
+    openPopTester,
+    closePopTester,
     openSettings,
     closeSettings,
     openDrawer,
@@ -3471,7 +4387,19 @@
       S.settings = await api.saveSettings(next);
       return probePhone({ quiet: true });
     },
-    getState: () => ({ view: S.view, device: S.device, proxy: S.proxy, tester: S.tester, runs: S.runs.length, update: S.update }),
+    getState: () => ({
+      view: S.view,
+      uiMode: S.uiMode,
+      modernView: S.modernView,
+      labTab: S.labTab,
+      profileOverride: S.profileOverride,
+      resolvedProfile: resolveCaptureProfile(),
+      device: S.device,
+      proxy: S.proxy,
+      tester: S.tester,
+      runs: S.runs.length,
+      update: S.update,
+    }),
   };
 
   async function init() {
@@ -3482,6 +4410,9 @@
     S.settings = meta.settings || S.settings;
     S.fixtureRefs = meta.fixtureRefs || null;
     S.calibration = meta.calibration || null;
+    S.profileOverride = ['auto', 'general', 'verification'].includes(S.settings.profileOverride)
+      ? S.settings.profileOverride
+      : 'auto';
     setVp8Profile(S.settings.vp8Profile === 'legacy' ? 'legacy' : 'ingest');
 
     if (meta.platform === 'darwin') {
@@ -3503,6 +4434,7 @@
     renderDeviceUI();
     await refreshRuns();
     await loadStudyView({ quiet: true });
+    await applyUiMode(S.settings.uiMode === 'classic' ? 'classic' : 'modern', { persist: false });
     logActivity(`SpecterCam Studio ${verTxt} ready · proxy listening on ${meta.proxy ? `${meta.proxy.lanIp}:${meta.proxy.port}` : ':8888'}.`);
     if (S.settings.ip) {
       await probePhone({ quiet: true });

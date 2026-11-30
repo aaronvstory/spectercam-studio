@@ -174,6 +174,8 @@ function defaultSettings() {
     exportDir: '',
     acceptedFixturePath: '',
     flaggedFixturePath: '',
+    uiMode: 'modern',
+    profileOverride: 'auto',
   };
 }
 

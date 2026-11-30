@@ -7,20 +7,33 @@
 <title>SpecterCam Studio</title>
 <link rel="stylesheet" href="styles.css">
 </head>
-<body>
+<body data-ui="modern" data-profile="general">
 <div id="app">
   <!-- TOP BAR -->
   <header class="topbar" id="topbar">
     <div class="brand">
       <span class="brand-mark" data-icon="aperture" data-size="15"></span>
       <span class="brand-name">SpecterCam Studio</span>
-      <span class="brand-ver num" id="top_ver">v1.6.0</span>
+      <span class="brand-ver num" id="top_ver">v1.7.0</span>
     </div>
 
     <!-- Live Proxy Indicator Chip -->
     <div class="top-chip" id="top_proxy_chip" title="Built-in local capture proxy">
       <span class="dot ok" id="top_proxy_dot"></span>
       <span class="num" id="top_proxy_addr">Proxy :8888</span>
+    </div>
+
+    <!-- Modern Top-Bar Quick Popover Triggers (Phone Setup QR + Camera Tester) -->
+    <div class="top-pop-tools" id="top_pop_tools">
+      <button class="btn btn-sm btn-ghost" id="btn_pop_qr" type="button" title="iPhone Wi-Fi proxy &amp; CA certificate QR setup">
+        <span data-icon="qr" data-size="13"></span>
+        <span>Phone Setup</span>
+      </button>
+      <button class="btn btn-sm btn-ghost" id="btn_pop_tester" type="button" title="Built-in HTTPS mobile Camera Tester">
+        <span data-icon="camera" data-size="13"></span>
+        <span>Camera Tester</span>
+        <span class="nav-count num" id="top_tester_count" hidden>0</span>
+      </button>
     </div>
 
     <div class="topbar-spacer"></div>
@@ -51,7 +64,26 @@
 
   <!-- LEFT SIDEBAR -->
   <aside class="sidebar">
-    <nav class="nav" aria-label="Workspace">
+    <!-- Modern 3-Tab Navigation -->
+    <nav class="nav nav-modern" id="nav_modern" aria-label="Workspace">
+      <button class="nav-item on" data-mview="capture" type="button">
+        <span data-icon="radio" data-size="16"></span>
+        <span class="nav-lbl">Capture</span>
+      </button>
+      <button class="nav-item" data-mview="sessions" type="button">
+        <span data-icon="list" data-size="16"></span>
+        <span class="nav-lbl">Sessions</span>
+        <span class="nav-count num" id="mnav_run_count">0</span>
+      </button>
+      <button class="nav-item" data-mview="lab" type="button">
+        <span data-icon="grid" data-size="16"></span>
+        <span class="nav-lbl">Lab</span>
+        <span class="nav-count num" id="mnav_study_prog" hidden>0/12</span>
+      </button>
+    </nav>
+
+    <!-- Classic 6-Tab Navigation (preserved through v1.7.x via Classic UI toggle) -->
+    <nav class="nav nav-classic" id="nav_classic" aria-label="Workspace (Classic)">
       <button class="nav-item on" data-view="capture" type="button">
         <span data-icon="radio" data-size="16"></span>
         <span class="nav-lbl">Live Capture</span>
@@ -83,7 +115,7 @@
 
     <div class="sidebar-spacer"></div>
 
-    <!-- Device telemetry summary card in sidebar -->
+    <!-- Device telemetry summary card in sidebar (Classic mode; Modern uses Status Strip) -->
     <section class="side-device" id="side_device">
       <div class="side-device-head">
         <span class="side-device-title">iPhone Telemetry</span>
@@ -94,16 +126,20 @@
       </div>
     </section>
 
-    <!-- Sidebar footer: Runs Folder + Auto-Updater -->
+    <!-- Sidebar footer: Runs Folder + UI Switch + Auto-Updater -->
     <footer class="sidebar-foot">
       <button class="foot-link" id="btn_open_runs" type="button">
         <span data-icon="folder" data-size="14"></span>
         <span>Open Runs Folder</span>
       </button>
+      <button class="foot-link" id="btn_toggle_ui_mode" type="button" title="Switch between Modern 3-tab UI and Classic 6-tab UI">
+        <span data-icon="sliders" data-size="14"></span>
+        <span id="btn_toggle_ui_lbl">Classic UI</span>
+      </button>
 
       <div class="updater-box" id="updater_box">
         <div class="updater-row">
-          <span class="updater-ver num" id="side_ver">v1.6.0</span>
+          <span class="updater-ver num" id="side_ver">v1.7.0</span>
           <button class="link-btn" id="btn_check_update" type="button">Check for Updates</button>
         </div>
         <div class="updater-msg" id="updater_msg" hidden></div>
@@ -122,15 +158,43 @@
   <!-- MAIN CONTENT -->
   <main class="canvas" id="canvas">
 
+    <!-- PERSISTENT STATUS STRIP (Modern mode: device · build __text · physics+grain · active arm · capture · profile) -->
+    <div class="status-strip" id="status_strip" role="region" aria-label="Live telemetry status strip">
+      <button class="ss-seg" id="ss_device" type="button" title="Click to refresh iPhone telemetry or configure SSH">
+        <span class="dot" id="ss_dev_dot"></span>
+        <span class="num" id="ss_dev_txt">No iPhone</span>
+      </button>
+      <span class="ss-sep" aria-hidden="true">·</span>
+      <button class="ss-seg num" id="ss_physics" type="button" title="Live iPhone physics[5] and film grain levels">Phys — · Grain —</button>
+      <span class="ss-sep" aria-hidden="true">·</span>
+      <button class="ss-seg" id="ss_arm" type="button" title="Active study arm (click to open Lab → Study)">No active arm</button>
+      <span class="ss-sep" aria-hidden="true">·</span>
+      <button class="ss-seg" id="ss_capture" type="button" title="Live capture state">
+        <span class="dot" id="ss_cap_dot"></span>
+        <span class="num" id="ss_cap_txt">Idle</span>
+      </button>
+      <div class="ss-spacer"></div>
+      <div class="ss-profile-wrap">
+        <button class="ss-profile-pill" id="ss_profile" type="button" title="Capture profile auto-detects Verification on liveness socket, vendor PDF, or active arm. Click to override.">
+          <span id="ss_profile_txt">General · auto</span>
+        </button>
+        <div class="profile-menu" id="profile_menu" hidden>
+          <button class="pm-opt on" type="button" data-prof-opt="auto"><b>Auto-detect</b><span>Verification on arm / detect socket / PDF; else General</span></button>
+          <button class="pm-opt" type="button" data-prof-opt="general"><b>General</b><span>Any app or site (HTTPS/WSS traffic &amp; camera stream)</span></button>
+          <button class="pm-opt" type="button" data-prof-opt="verification"><b>Verification</b><span>Liveness detect timeline, 11-check PDF &amp; clip gate</span></button>
+        </div>
+      </div>
+    </div>
+
     <!-- ==================== VIEW 1: LIVE CAPTURE ==================== -->
     <section class="view on" id="view_capture">
       <div class="page-head">
         <div>
-          <h1>Live Capture</h1>
-          <p class="page-sub">Capture HTTPS, WebSocket detect frames, and iPhone telemetry in one click — no terminal or Safari Dev Mode needed.</p>
+          <h1 id="cap_page_title">Capture</h1>
+          <p class="page-sub" id="cap_page_sub">Record HTTPS traffic, WebSocket frames, and camera streams from any app or site in one click.</p>
         </div>
         <div class="page-actions">
-          <button class="btn btn-sm" id="btn_pull_snapshot" type="button" title="Refresh iPhone telemetry and pull DEV dump if present">
+          <button class="btn btn-sm" id="btn_pull_snapshot" type="button" title="Refresh iPhone telemetry and pull NV12 dump if present">
             <span data-icon="phone" data-size="13"></span>
             <span>Pull Snapshot</span>
           </button>
@@ -153,6 +217,9 @@
             <div class="clock-hint" id="clock_hint">Press Start Capture right before starting your session on the iPhone.</div>
           </div>
           <div class="deck-actions">
+            <div class="deck-label-inline" id="deck_label_inline">
+              <input class="inp num" type="text" id="f_label_quick" value="run01_vcam" placeholder="Session name..." aria-label="Session name">
+            </div>
             <button class="btn btn-lg btn-primary" id="btn_capture_main" type="button">
               <span data-icon="play" data-size="15"></span>
               <span id="btn_capture_main_lbl">Start Capture</span>
@@ -174,51 +241,58 @@
             <span class="lkpi-lbl">WebSocket Frames</span>
             <span class="lkpi-val num" id="stat_ws">0</span>
           </div>
-          <div class="lkpi">
+          <div class="lkpi verif-only" id="lkpi_detect">
             <span class="lkpi-lbl">Detect Events</span>
             <span class="lkpi-val num" id="stat_detect">0</span>
           </div>
-          <div class="lkpi">
+          <div class="lkpi verif-only" id="lkpi_mask">
             <span class="lkpi-lbl">Latest Detect Mask</span>
             <span class="lkpi-val num lkpi-mask" id="stat_mask">—</span>
           </div>
         </div>
       </div>
 
-      <!-- PRE-RUN CLIP GATE & PHYSICS LEVEL SUGGESTION -->
-      <div class="panel clip-gate-panel" id="clip_gate_panel">
-        <div class="panel-head">
-          <div>
-            <h2>Pre-Run Clip Gate &amp; Physics Suggestion</h2>
-            <p class="panel-sub">Score a candidate video before capture. Warns when <code>luma_std &lt; 1.4</code> or <code>near_dup &gt; 2%</code> (<code>YDIF &lt; 0.15</code>, native Y plane) and recommends physics levels for target <code>luma_std 2–4, near_dup ≤ 1%</code>.</p>
-          </div>
-          <div class="page-actions">
-            <button class="btn btn-sm" id="btn_gate_score_device" type="button" title="Pull and score the video currently playing on the connected iPhone">
-              <span data-icon="phone" data-size="13"></span>
-              <span>Score Phone Clip</span>
-            </button>
-            <button class="btn btn-sm btn-primary" id="btn_gate_pick_clip" type="button">
-              <span data-icon="upload" data-size="13"></span>
-              <span>Score Local Clip</span>
-            </button>
-          </div>
-        </div>
-        <div id="clip_gate_body">
-          <div class="clip-gate-empty" id="clip_gate_drop" tabindex="0" role="button">
-            <span class="dz-ico" data-icon="activity" data-size="18"></span>
+      <!-- PRE-RUN CLIP GATE & PHYSICS LEVEL SUGGESTION (Collapsible drawer in Modern mode) -->
+      <details class="cap-drawer" id="drawer_clip_gate">
+        <summary class="cap-drawer-sum">
+          <span class="cap-drawer-title">Pre-Run Clip Gate &amp; Physics Suggestion</span>
+          <span class="cap-drawer-meta num" id="drawer_gate_meta">Optional · score a clip before capture</span>
+        </summary>
+        <div class="panel clip-gate-panel" id="clip_gate_panel">
+          <div class="panel-head">
             <div>
-              <b>Drop a candidate video (.mp4, .mov, .webm, .mkv) here or click Score Local Clip</b>
-              <span>Checks band verdict against stored fixture references and suggests Camera Physics levels before you start.</span>
+              <h2>Pre-Run Clip Gate &amp; Physics Suggestion</h2>
+              <p class="panel-sub">Score a candidate video before capture. Warns when <code>luma_std &lt; 1.4</code> or <code>near_dup &gt; 2%</code> (<code>YDIF &lt; 0.15</code>, native Y plane) and recommends physics levels for target <code>luma_std 2–4, near_dup ≤ 1%</code>.</p>
+            </div>
+            <div class="page-actions">
+              <button class="btn btn-sm" id="btn_gate_score_device" type="button" title="Pull and score the video currently playing on the connected iPhone">
+                <span data-icon="phone" data-size="13"></span>
+                <span>Score Phone Clip</span>
+              </button>
+              <button class="btn btn-sm btn-primary" id="btn_gate_pick_clip" type="button">
+                <span data-icon="upload" data-size="13"></span>
+                <span>Score Local Clip</span>
+              </button>
+            </div>
+          </div>
+          <div id="clip_gate_body">
+            <div class="clip-gate-empty" id="clip_gate_drop" tabindex="0" role="button">
+              <span class="dz-ico" data-icon="activity" data-size="18"></span>
+              <div>
+                <b>Drop a candidate video (.mp4, .mov, .webm, .mkv) here or click Score Local Clip</b>
+                <span>Checks band verdict against stored fixture references and suggests Camera Physics levels before you start.</span>
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      </details>
 
       <div class="capture-grid">
-        <!-- LEFT COLUMN: QR PROXY SETUP + RUN DETAILS -->
+        <!-- LEFT COLUMN: QR PROXY SETUP (reparented to top-bar popover in Modern) + RUN DETAILS DRAWER -->
         <div class="capture-main">
-          <!-- Built-in Proxy & iPhone QR Setup -->
-          <div class="panel">
+          <!-- Built-in Proxy & iPhone QR Setup host -->
+          <div id="capture_qr_host">
+            <div class="panel" id="qr_setup_panel">
             <div class="panel-head">
               <div>
                 <h2>iPhone Wi-Fi Proxy &amp; Certificate Setup</h2>
@@ -256,9 +330,15 @@
               </div>
             </div>
           </div>
+          </div>
 
-          <!-- Run Metadata, Verdict & Optional Local Files -->
-          <div class="panel">
+          <!-- Run Metadata, Verdict & Optional Local Files (Collapsible drawer in Modern mode) -->
+          <details class="cap-drawer" id="drawer_manual_files">
+            <summary class="cap-drawer-sum">
+              <span class="cap-drawer-title">Verdict, Eligibility &amp; Manual Attachments</span>
+              <span class="cap-drawer-meta num" id="drawer_files_meta">PASS · Eligible · 0 files</span>
+            </summary>
+            <div class="panel" id="capture_meta_panel">
             <div class="panel-head">
               <div>
                 <h2>Run Folder, Verdict &amp; Optional Files</h2>
@@ -355,10 +435,17 @@
               </button>
             </div>
           </div>
+          </details>
         </div>
 
-        <!-- RIGHT COLUMN: LIVE IPHONE TELEMETRY + ACTIVITY LOG -->
+        <!-- RIGHT COLUMN: LIVE IPHONE TELEMETRY + ACTIVITY LOG (Collapsible drawer in Modern mode) -->
         <aside class="capture-aside">
+          <details class="cap-drawer" id="drawer_device_log">
+            <summary class="cap-drawer-sum">
+              <span class="cap-drawer-title">iPhone Snapshot, Auto-Dump &amp; Activity Log</span>
+              <span class="cap-drawer-meta num" id="drawer_dev_meta">Telemetry &amp; log</span>
+            </summary>
+            <div class="cap-aside-stack">
           <div class="panel">
             <div class="panel-head">
               <div>
@@ -391,8 +478,46 @@
             </div>
             <div class="activity-list" id="activity_log"></div>
           </div>
+            </div>
+          </details>
         </aside>
       </div>
+    </section>
+
+    <!-- ==================== MODERN VIEW: SESSIONS (Master-Detail) ==================== -->
+    <section class="view" id="view_sessions">
+      <div class="sessions-split">
+        <aside class="sessions-rail">
+          <div class="sessions-rail-head">
+            <h2>Sessions</h2>
+            <div class="sessions-rail-actions">
+              <button class="btn btn-compact" id="btn_sess_import" type="button" title="Quick inspect any .har, .bin, video, or .pdf file">Open File</button>
+              <button class="btn btn-compact" id="btn_sess_export" type="button" title="Export manifest CSV">CSV</button>
+            </div>
+          </div>
+          <div class="sessions-search-wrap">
+            <input class="inp" type="search" id="sess_search" placeholder="Filter sessions...">
+          </div>
+          <div class="sessions-filter-row" id="sess_filter_pills">
+            <button class="fpill on" type="button" data-sf="ALL">All</button>
+            <button class="fpill" type="button" data-sf="PASS">PASS</button>
+            <button class="fpill" type="button" data-sf="FAIL">FAIL</button>
+            <button class="fpill" type="button" data-sf="EXCL">Excluded</button>
+          </div>
+          <div class="sessions-list" id="sessions_list"></div>
+        </aside>
+        <div class="sessions-detail-host" id="sessions_detail_host"></div>
+      </div>
+    </section>
+
+    <!-- ==================== MODERN VIEW: LAB (Study / Pass vs Fail / Calibration) ==================== -->
+    <section class="view" id="view_lab">
+      <div class="lab-subtab-bar" id="lab_subtab_bar" role="tablist" aria-label="Lab tools">
+        <button class="lab-tab on" type="button" role="tab" data-lab-tab="study">Study</button>
+        <button class="lab-tab" type="button" role="tab" data-lab-tab="passfail">Pass vs Fail</button>
+        <button class="lab-tab" type="button" role="tab" data-lab-tab="calibration">Calibration</button>
+      </div>
+      <div class="lab-content-host" id="lab_content_host"></div>
     </section>
 
     <!-- ==================== VIEW 1.25: PASS VS FAIL DECISION SCREEN ==================== -->
@@ -792,10 +917,13 @@
         </div>
       </div>
 
+      <!-- Modern Session Headline Card (3 delivered numbers + verdict + eligibility; general traffic headline when no video) -->
+      <div class="session-headline-card" id="session_headline_card" hidden></div>
+
       <!-- Backend Bundle (LivenessVideo 3-Metric Readout + Portrait + SelfiePhoto) -->
       <div id="oracle_bundle_wrap" hidden></div>
 
-      <!-- Vendor PDF 11-Check & Multi-Attempt Liveness Readout Section -->
+      <!-- Vendor PDF Compact Summary (Modern) / Full 11-Check Card (Classic) -->
       <div id="oracle_pdf_wrap" hidden></div>
 
       <!-- Empty state -->
@@ -809,62 +937,7 @@
         </div>
       </div>
 
-      <!-- Bench / Video Pipeline Results -->
-      <div id="oracle_bench_wrap" hidden>
-        <div class="verdict-hero" id="verdict_hero">
-          <div class="vh-left">
-            <span class="vh-icon" id="vh_icon"></span>
-            <div>
-              <div class="vh-source" id="vh_source">sensor_arm0</div>
-              <h2 class="vh-title" id="vh_title">5 / 5 Checks Passed</h2>
-              <p class="vh-summary" id="vh_summary"></p>
-            </div>
-          </div>
-          <div class="vh-meta" id="vh_meta"></div>
-        </div>
-
-        <div class="metric-cards" id="metric_cards"></div>
-
-        <div class="analyze-grid">
-          <div class="panel">
-            <div class="panel-head">
-              <div>
-                <h2>Sensor Baseline Comparison</h2>
-                <p class="panel-sub">Normalized against the real iPhone 11 front camera (640×480 420v)</p>
-              </div>
-              <div class="chart-legend" id="chart_legend"></div>
-            </div>
-            <div class="chart-wrap">
-              <canvas id="cmp_chart" class="chart-canvas"></canvas>
-            </div>
-          </div>
-
-          <div class="panel">
-            <div class="panel-head">
-              <div>
-                <h2>Exact Metric Breakdown &amp; Ours/Sensor Ratios</h2>
-                <p class="panel-sub">Exact multiplicative ratios (×) and spectral deltas (Δ dB) on every pipeline metric.</p>
-              </div>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table compact">
-                <thead>
-                  <tr>
-                    <th>Metric</th>
-                    <th class="r">Sensor</th>
-                    <th class="r" id="th_runA">Current</th>
-                    <th class="r">Ours / Sensor</th>
-                    <th class="r" id="th_runB">Compare</th>
-                  </tr>
-                </thead>
-                <tbody id="ora_cmp_body"></tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- HAR Inspector Section -->
+      <!-- HAR Traffic Primary Panel (shown whenever a HAR exists — works for any site or app) -->
       <div id="oracle_har_wrap" hidden>
         <div class="panel har-panel">
           <div class="panel-head">
@@ -876,30 +949,6 @@
               <span data-icon="shield" data-size="13"></span>
               <span>Export Redacted HAR</span>
             </button>
-          </div>
-
-          <div class="har-section">
-            <div class="har-sec-head">
-              <h3>WebSocket Detect Transitions</h3>
-              <span class="har-sec-meta num" id="har_detect_meta"></span>
-            </div>
-            <div class="detect-timeline" id="har_detect_bars"></div>
-          </div>
-
-          <div class="har-two-col">
-            <div class="har-subpanel">
-              <h3>getUserMedia &amp; Media Constraints</h3>
-              <div class="table-wrap">
-                <table class="data-table compact">
-                  <thead><tr><th>Constraint</th><th class="r">Value</th></tr></thead>
-                  <tbody id="har_constraints_body"></tbody>
-                </table>
-              </div>
-            </div>
-            <div class="har-subpanel">
-              <h3>SDP Video Codec Summary</h3>
-              <div id="har_sdp_summary" class="sdp-box"></div>
-            </div>
           </div>
 
           <div class="har-section">
@@ -922,8 +971,110 @@
               </table>
             </div>
           </div>
+
+          <!-- Deep HAR panels (Detect timeline, getUserMedia constraints, SDP) live in Details expander in Modern mode -->
+          <div id="har_deep_host">
+            <div id="har_deep_inner">
+              <div class="har-section">
+                <div class="har-sec-head">
+                  <h3>WebSocket Detect Transitions</h3>
+                  <span class="har-sec-meta num" id="har_detect_meta"></span>
+                </div>
+                <div class="detect-timeline" id="har_detect_bars"></div>
+              </div>
+
+              <div class="har-two-col">
+                <div class="har-subpanel">
+                  <h3>getUserMedia &amp; Media Constraints</h3>
+                  <div class="table-wrap">
+                    <table class="data-table compact">
+                      <thead><tr><th>Constraint</th><th class="r">Value</th></tr></thead>
+                      <tbody id="har_constraints_body"></tbody>
+                    </table>
+                  </div>
+                </div>
+                <div class="har-subpanel">
+                  <h3>SDP Video Codec Summary</h3>
+                  <div id="har_sdp_summary" class="sdp-box"></div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
+
+      <!-- Per-Session Technical Details Expander (collapsed by default in Modern; expanded & borderless in Classic) -->
+      <details class="session-details-exp" id="session_details_exp">
+        <summary class="session-details-sum">
+          <span>Technical Details</span>
+          <span class="cap-drawer-meta num" id="session_details_meta">Bench metrics · SDP · Constraints · 11-check breakdown · Manifest</span>
+        </summary>
+        <div class="session-details-body" id="session_details_body">
+          <!-- Bench / Video Pipeline Results -->
+          <div id="oracle_bench_wrap" hidden>
+            <div class="verdict-hero" id="verdict_hero">
+              <div class="vh-left">
+                <span class="vh-icon" id="vh_icon"></span>
+                <div>
+                  <div class="vh-source" id="vh_source">sensor_arm0</div>
+                  <h2 class="vh-title" id="vh_title">5 / 5 Checks Passed</h2>
+                  <p class="vh-summary" id="vh_summary"></p>
+                </div>
+              </div>
+              <div class="vh-meta" id="vh_meta"></div>
+            </div>
+
+            <div class="metric-cards" id="metric_cards"></div>
+
+            <div class="analyze-grid">
+              <div class="panel">
+                <div class="panel-head">
+                  <div>
+                    <h2>Sensor Baseline Comparison</h2>
+                    <p class="panel-sub">Normalized against the real iPhone 11 front camera (640×480 420v)</p>
+                  </div>
+                  <div class="chart-legend" id="chart_legend"></div>
+                </div>
+                <div class="chart-wrap">
+                  <canvas id="cmp_chart" class="chart-canvas"></canvas>
+                </div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-head">
+                  <div>
+                    <h2>Exact Metric Breakdown &amp; Ours/Sensor Ratios</h2>
+                    <p class="panel-sub">Exact multiplicative ratios (×) and spectral deltas (Δ dB) on every pipeline metric.</p>
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table compact">
+                    <thead>
+                      <tr>
+                        <th>Metric</th>
+                        <th class="r">Sensor</th>
+                        <th class="r" id="th_runA">Current</th>
+                        <th class="r">Ours / Sensor</th>
+                        <th class="r" id="th_runB">Compare</th>
+                      </tr>
+                    </thead>
+                    <tbody id="ora_cmp_body"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Deep HAR slot (reparented here in Modern mode) -->
+          <div id="session_details_har_slot"></div>
+
+          <!-- Deep 11-check & multi-attempt PDF slot (populated in Modern mode) -->
+          <div id="session_details_pdf_slot"></div>
+
+          <!-- Raw manifest & device flags summary (Modern mode) -->
+          <div id="session_raw_manifest" hidden></div>
+        </div>
+      </details>
     </section>
 
     <!-- ==================== VIEW 3: RUN HISTORY ==================== -->
@@ -1133,10 +1284,35 @@
       </div>
 
       <div class="set-group">
+        <div class="set-group-head">Workspace Layout &amp; Capture Profile</div>
+        <div class="set-body">
+          <div class="two-col-eq">
+            <div class="field">
+              <label class="field-lbl" for="s_ui_mode">Interface Mode</label>
+              <select class="inp sel" id="s_ui_mode">
+                <option value="modern">Modern · 3-tab calm workspace (v1.7)</option>
+                <option value="classic">Classic · 6-tab layout (v1.6)</option>
+              </select>
+              <span class="field-hint">Presentation only — manifest, studies, and captures are identical.</span>
+            </div>
+            <div class="field">
+              <label class="field-lbl" for="s_profile_override">Capture Profile</label>
+              <select class="inp sel" id="s_profile_override">
+                <option value="auto">Auto-detect (Recommended)</option>
+                <option value="general">General (any app / site)</option>
+                <option value="verification">Verification (liveness &amp; 11-check)</option>
+              </select>
+              <span class="field-hint">Auto activates Verification on active arm, detect socket, or vendor PDF.</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="set-group">
         <div class="set-group-head">Software Updates</div>
         <div class="set-body update-modal-row">
           <div>
-            <b id="modal_upd_ver">SpecterCam Studio v1.4.0</b>
+            <b id="modal_upd_ver">SpecterCam Studio v1.7.0</b>
             <div class="field-hint" id="modal_upd_status">Checks GitHub Releases (aaronvstory/spectercam-studio) with staged Restart &amp; Update.</div>
           </div>
           <div class="update-modal-btns">
@@ -1154,6 +1330,37 @@
       <button class="btn btn-sm" id="btn_cancel_settings" type="button">Cancel</button>
       <button class="btn btn-sm btn-primary" id="btn_save_settings" type="button">Save &amp; Connect</button>
     </div>
+  </div>
+</div>
+
+<!-- TOP-BAR POPOVER MODALS (Modern mode: Phone Setup QR & Camera Tester) -->
+<div class="scrim" id="pop_qr_scrim" hidden>
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-label="iPhone Wi-Fi Proxy and Certificate Setup">
+    <div class="modal-head">
+      <div>
+        <h2>Phone Setup &amp; Wi-Fi Proxy</h2>
+        <p class="modal-sub">One-time CA install via Safari and Wi-Fi manual proxy settings.</p>
+      </div>
+      <button class="btn btn-ghost btn-icon btn-sm" id="btn_close_pop_qr" type="button" aria-label="Close">
+        <span data-icon="x" data-size="15"></span>
+      </button>
+    </div>
+    <div class="modal-body" id="pop_qr_host"></div>
+  </div>
+</div>
+
+<div class="scrim" id="pop_tester_scrim" hidden>
+  <div class="modal modal-xl" role="dialog" aria-modal="true" aria-label="Camera Tester">
+    <div class="modal-head">
+      <div>
+        <h2>Camera Tester</h2>
+        <p class="modal-sub">Built-in HTTPS mobile camera tester hosted on LAN — scan on iPhone to inspect FPS, resolution, and framing.</p>
+      </div>
+      <button class="btn btn-ghost btn-icon btn-sm" id="btn_close_pop_tester" type="button" aria-label="Close">
+        <span data-icon="x" data-size="15"></span>
+      </button>
+    </div>
+    <div class="modal-body" id="pop_tester_host"></div>
   </div>
 </div>
 
