@@ -549,6 +549,8 @@ function sanitizePhysicsLevels(raw) {
   return out;
 }
 
+const BOOLEAN_FLAG_KEYS = Object.freeze(['poolguard', 'coltag', 'lowlat', 'mirror']);
+
 function sanitizeGrainLevel(raw) {
   if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
   if (typeof raw === 'string') {
@@ -560,14 +562,28 @@ function sanitizeGrainLevel(raw) {
   return Number.isFinite(n) ? Math.max(0, Math.min(3, n)) : null;
 }
 
-// Writes 1-byte '0'..'3' reversible tmp tunables atomically (tmp + chmod 0666 + mv -f)
-// to BOTH /var/jb/tmp/.spcam_phys_* (and optional .spcam_grain) and validated $RDIR/.spcam_*
+function sanitizeBooleanFlags(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const k of BOOLEAN_FLAG_KEYS) {
+    if (raw[k] === undefined || raw[k] === null || raw[k] === '') continue;
+    const v = raw[k];
+    if (v === true || v === 1 || v === '1') out[k] = 1;
+    else if (v === false || v === 0 || v === '0') out[k] = 0;
+  }
+  return out;
+}
+
+// Writes 1-byte '0'..'3' (or '0'..'1' for whitelisted boolean flags) reversible tmp tunables atomically
+// (tmp + chmod 0666 + mv -f) to BOTH /var/jb/tmp/.spcam_* and validated $RDIR/.spcam_*
 // (matching vcamswap.c read_tunable_dual last-writer-wins), with pre-write symlink checks and dual-path readback.
 function buildApplyPhysicsCommand(rawLevels, opts = {}) {
   const lv = sanitizePhysicsLevels(rawLevels);
   const rawGrain = (opts && opts.grain !== undefined) ? opts.grain : (rawLevels && rawLevels.grain);
   const grain = sanitizeGrainLevel(rawGrain);
-  const writeKeys = grain !== null ? [...PHYSICS_KEYS, 'grain'] : [...PHYSICS_KEYS];
+  const flags = sanitizeBooleanFlags(opts && opts.flags);
+  const flagKeys = Object.keys(flags);
+  const writeKeys = [...PHYSICS_KEYS, ...(grain !== null ? ['grain'] : []), ...flagKeys];
   const lines = [
     'set -e',
     'RDIR=/var/jb/tmp',
@@ -606,6 +622,11 @@ function buildApplyPhysicsCommand(rawLevels, opts = {}) {
     lines.push(`write_flag "/var/jb/tmp/.spcam_grain" "${gv}"`);
     lines.push(`if [ "$RDIR" != "/var/jb/tmp" ]; then write_flag "$RDIR/.spcam_grain" "${gv}"; fi`);
   }
+  for (const fk of flagKeys) {
+    const fv = String(flags[fk]);
+    lines.push(`write_flag "/var/jb/tmp/.spcam_${fk}" "${fv}"`);
+    lines.push(`if [ "$RDIR" != "/var/jb/tmp" ]; then write_flag "$RDIR/.spcam_${fk}" "${fv}"; fi`);
+  }
   lines.push('echo "APPLIED_RDIR_PATH=$RDIR"');
   lines.push(`for k in ${writeKeys.join(' ')}; do`);
   lines.push('  V=$(cat "/var/jb/tmp/.spcam_$k" 2>/dev/null | head -c 4)');
@@ -615,12 +636,12 @@ function buildApplyPhysicsCommand(rawLevels, opts = {}) {
   lines.push('    echo "APPLIED_RDIR_$k=${VR:-err}"');
   lines.push('  fi');
   lines.push('done');
-  return { levels: lv, grain, cmd: lines.join('\n') };
+  return { levels: lv, grain, flags, cmd: lines.join('\n') };
 }
 
 async function applyPhysicsLevelsAsync(ip, keyPath, rawLevels, opts = {}) {
   if (!ip) return { ok: false, error: 'No iPhone IP configured.' };
-  const { levels, grain, cmd } = buildApplyPhysicsCommand(rawLevels, opts);
+  const { levels, grain, flags, cmd } = buildApplyPhysicsCommand(rawLevels, opts);
   const res = await sshExecAsync(ip, keyPath, cmd, 12000);
   if (res.rc !== 0) {
     const detail = (res.stderr && res.stderr.includes('ERR_SYMLINK')) ? res.stderr
@@ -629,6 +650,7 @@ async function applyPhysicsLevelsAsync(ip, keyPath, rawLevels, opts = {}) {
       ok: false,
       levels,
       grain,
+      flags,
       error: humanizeSshError(detail, ip, keyPath),
     };
   }
@@ -661,10 +683,18 @@ async function applyPhysicsLevelsAsync(ip, keyPath, rawLevels, opts = {}) {
       mismatches.push(`RDIR grain: expected ${grain}, got ${readbackRdir.grain || 'missing'}`);
     }
   }
-  if (mismatches.length > 0) {
-    return { ok: false, levels, grain, readback, readbackRdir, error: `Readback mismatch: ${mismatches.join('; ')}` };
+  for (const fk of Object.keys(flags)) {
+    if (readback[fk] !== String(flags[fk])) {
+      mismatches.push(`${fk}: expected ${flags[fk]}, got ${readback[fk] || 'missing'}`);
+    }
+    if (rdirPath !== '/var/jb/tmp' && readbackRdir[fk] !== String(flags[fk])) {
+      mismatches.push(`RDIR ${fk}: expected ${flags[fk]}, got ${readbackRdir[fk] || 'missing'}`);
+    }
   }
-  return { ok: true, levels, grain, readback, readbackRdir };
+  if (mismatches.length > 0) {
+    return { ok: false, levels, grain, flags, readback, readbackRdir, error: `Readback mismatch: ${mismatches.join('; ')}` };
+  }
+  return { ok: true, levels, grain, flags, readback, readbackRdir };
 }
 
 module.exports = {

@@ -4,14 +4,15 @@ const fs = require('fs');
 const path = require('path');
 const { CANONICAL_CHECKS } = require('./pdf_parser');
 const { evaluateCalibration } = require('./calibration');
+const LEVELS = require('./levels');
 
 const Z95 = 1.959963984540054;
 
 const GRAIN_LABELS = Object.freeze({
-  0: 'Off',
-  1: 'Balanced',
-  2: 'Light',
-  3: 'Strong',
+  0: LEVELS.GRADED_LABELS[0],
+  1: LEVELS.GRADED_LABELS[1],
+  2: LEVELS.GRADED_LABELS[2],
+  3: LEVELS.GRADED_LABELS[3],
 });
 
 const INELIGIBLE_REASONS = Object.freeze({
@@ -20,7 +21,7 @@ const INELIGIBLE_REASONS = Object.freeze({
   callback_access_denied: 'Callback / Access Denied',
 });
 
-function normalizeGrain(v, fallback = 1) {
+function normalizeGrain(v, fallback = LEVELS.SENSOR_PARITY_DEFAULTS.grain) {
   if (v === null || v === undefined || typeof v === 'boolean') return fallback;
   if (typeof v === 'string') {
     if (!v.trim()) return fallback;
@@ -31,9 +32,10 @@ function normalizeGrain(v, fallback = 1) {
   return Number.isFinite(n) ? Math.max(0, Math.min(3, n)) : fallback;
 }
 
-function grainLabel(v) {
-  const n = normalizeGrain(v, 1);
-  return GRAIN_LABELS[n] || 'Balanced';
+function grainLabel(v, grainOrder = LEVELS.GRAIN_ORDER_VERSION) {
+  const defVal = grainOrder === 1 ? 1 : LEVELS.SENSOR_PARITY_DEFAULTS.grain;
+  const n = normalizeGrain(v, defVal);
+  return LEVELS.grainLabel(n, { grainOrder, fallback: LEVELS.GRADED_LABELS[2] });
 }
 
 function normalizeIneligibleReason(raw) {
@@ -131,13 +133,13 @@ function inferPhysicsMode(lv) {
   return vec.some((x) => x > 0) ? 'on' : 'off';
 }
 
-function parsePhysicsLevel(v) {
-  if (v === null || v === undefined || v === '' || v === '-' || v === 'def') return 0;
-  const n = Math.round(Number(v));
-  return Number.isFinite(n) ? Math.max(0, Math.min(3, n)) : 0;
+function parsePhysicsLevel(v, grainOrder = LEVELS.GRAIN_ORDER_VERSION) {
+  const defVal = grainOrder === 1 ? 0 : 1;
+  const n = LEVELS.parseDeviceLevel(v, defVal);
+  return n === null ? 0 : n;
 }
 
-function normalizeArm(raw, idx = 0, seenIds = null) {
+function normalizeArm(raw, idx = 0, seenIds = null, grainOrder = LEVELS.GRAIN_ORDER_VERSION) {
   const a = raw && typeof raw === 'object' ? raw : {};
   const label = String(a.label || a.name || `Arm ${idx + 1}`).trim().slice(0, 64) || `Arm ${idx + 1}`;
   const baseId = sanitizeArmId(a.id || label || `arm_${idx + 1}`);
@@ -152,7 +154,8 @@ function normalizeArm(raw, idx = 0, seenIds = null) {
   const defaultClip = clipBand === 'below' ? 'Below-band clip' : (clipBand === 'inband' ? 'In-band clip' : '');
   const clip = String(a.clip != null ? a.clip : defaultClip).trim().slice(0, 120);
   const physicsMode = (a.physics_mode === 'off' || a.physics_mode === 'on') ? a.physics_mode : inferPhysicsMode(physicsLevels);
-  const grain = normalizeGrain(a.grain, 1);
+  const defGrain = grainOrder === 1 ? 1 : LEVELS.SENSOR_PARITY_DEFAULTS.grain;
+  const grain = normalizeGrain(a.grain, defGrain);
 
   return {
     id,
@@ -171,70 +174,73 @@ function normalizeArm(raw, idx = 0, seenIds = null) {
 
 function defaultTwoByTwoStudy(targetN = 3) {
   const n = Math.max(1, Math.min(50, Math.round(Number(targetN) || 3)));
+  const defGrain = LEVELS.SENSOR_PARITY_DEFAULTS.grain;
   return {
     id: 'study_2x2_band_x_physics',
     name: '2×2 Study: Clip Band × Physics',
-    description: 'First controlled study: clip band (below / in-band) × camera physics (off / on), 3 capture-eligible sessions per cell.',
+    description: 'First controlled study: clip band (below / in-band) × camera physics (Off / On), 3 capture-eligible sessions per cell.',
     created_at: new Date().toISOString(),
+    grain_order: LEVELS.GRAIN_ORDER_VERSION,
     is_2x2: true,
     arms: [
       normalizeArm({
         id: 'below_phys_off',
-        label: 'Below-Band × Physics OFF',
+        label: 'Below-Band × Physics Off',
         clip: 'Below-band clip',
         clip_band: 'below',
         physics_mode: 'off',
         target_n: n,
         physics_levels: [0, 0, 0, 0, 0],
-        grain: 1,
-        notes: 'Below-band clip (luma_std < 1.4 or near_dup > 2%) with all 5 Camera Physics toggles OFF.',
+        grain: defGrain,
+        notes: 'Below-band clip (luma_std < 1.4 or near_dup > 2%) with all 5 Camera Physics toggles Off.',
       }, 0),
       normalizeArm({
         id: 'below_phys_on',
-        label: 'Below-Band × Physics ON',
+        label: 'Below-Band × Physics On',
         clip: 'Below-band clip',
         clip_band: 'below',
         physics_mode: 'on',
         target_n: n,
         physics_levels: [1, 3, 1, 2, 1],
-        grain: 1,
+        grain: defGrain,
         notes: 'Same below-band clip with recommended Camera Physics set applied.',
       }, 1),
       normalizeArm({
         id: 'inband_phys_off',
-        label: 'In-Band × Physics OFF',
+        label: 'In-Band × Physics Off',
         clip: 'In-band clip',
         clip_band: 'inband',
         physics_mode: 'off',
         target_n: n,
         physics_levels: [0, 0, 0, 0, 0],
-        grain: 1,
-        notes: 'In-band clip (luma_std >= 1.4, near_dup <= 2%) with all 5 Camera Physics toggles OFF.',
+        grain: defGrain,
+        notes: 'In-band clip (luma_std >= 1.4, near_dup <= 2%) with all 5 Camera Physics toggles Off.',
       }, 2),
       normalizeArm({
         id: 'inband_phys_on',
-        label: 'In-Band × Physics ON',
+        label: 'In-Band × Physics On',
         clip: 'In-band clip',
         clip_band: 'inband',
         physics_mode: 'on',
         target_n: n,
-        physics_levels: [0, 1, 1, 1, 1],
-        grain: 1,
-        notes: 'Same in-band clip with Camera Physics enabled.',
+        physics_levels: [1, 1, 1, 1, 1],
+        grain: defGrain,
+        notes: 'Same in-band clip with sensor-parity defaults (all Low, grain Medium).',
       }, 3),
     ],
   };
 }
 
-function ablationFiveArmTemplate({ clip = 'Baseline clip', targetN = 3, grain = 1 } = {}) {
+function ablationFiveArmTemplate({ clip = 'Baseline clip', targetN = 3, grain = LEVELS.SENSOR_PARITY_DEFAULTS.grain } = {}) {
   const n = Math.max(1, Math.min(50, Math.round(Number(targetN) || 3)));
-  const g = normalizeGrain(grain, 1);
+  const g = normalizeGrain(grain, LEVELS.SENSOR_PARITY_DEFAULTS.grain);
+  const med = LEVELS.levelLabel(2);
   return [
-    { id: 'ablate_flicker_l2', label: 'Flicker L2 Only', clip, target_n: n, physics_levels: [2, 0, 0, 0, 0], grain: g, notes: '50 Hz flicker at Level 2; all other physics toggles OFF.' },
-    { id: 'ablate_aeawb_l2', label: 'AE/AWB L2 Only', clip, target_n: n, physics_levels: [0, 2, 0, 0, 0], grain: g, notes: 'AE/AWB drift at Level 2; all other physics toggles OFF.' },
-    { id: 'ablate_vignette_l2', label: 'Vignette L2 Only', clip, target_n: n, physics_levels: [0, 0, 2, 0, 0], grain: g, notes: 'Lens vignette at Level 2; all other physics toggles OFF.' },
-    { id: 'ablate_focus_l2', label: 'Focus L2 Only', clip, target_n: n, physics_levels: [0, 0, 0, 2, 0], grain: g, notes: 'Focus breathing at Level 2; all other physics toggles OFF.' },
-    { id: 'ablate_shutter_l2', label: 'Shutter L2 Only', clip, target_n: n, physics_levels: [0, 0, 0, 0, 2], grain: g, notes: 'Motion rolling shutter at Level 2; all other physics toggles OFF.' },
+    { id: 'ablate_flicker_l2', label: `Flicker ${med} Only`, clip, target_n: n, physics_levels: [2, 0, 0, 0, 0], grain: g, notes: `50 Hz flicker at ${med}; all other physics toggles Off.` },
+    { id: 'ablate_aeawb_l2', label: `AE/AWB ${med} Only`, clip, target_n: n, physics_levels: [0, 2, 0, 0, 0], grain: g, notes: `AE/AWB drift at ${med}; all other physics toggles Off.` },
+    { id: 'ablate_vignette_l2', label: `Vignette ${med} Only`, clip, target_n: n, physics_levels: [0, 0, 2, 0, 0], grain: g, notes: `Lens vignette at ${med}; all other physics toggles Off.` },
+    { id: 'ablate_focus_l2', label: `Focus ${med} Only`, clip, target_n: n, physics_levels: [0, 0, 0, 2, 0], grain: g, notes: `Focus breathing at ${med}; all other physics toggles Off.` },
+    { id: 'ablate_shutter_l2', label: `Shutter ${med} Only`, clip, target_n: n, physics_levels: [0, 0, 0, 0, 2], grain: g, notes: `Motion rolling shutter at ${med}; all other physics toggles Off.` },
   ].map((a, idx) => normalizeArm(a, idx));
 }
 
@@ -253,9 +259,11 @@ class StudyStore {
 
   _normalizeStudy(st) {
     const seen = new Set();
-    const arms = (Array.isArray(st.arms) ? st.arms : []).map((a, idx) => normalizeArm(a, idx, seen));
+    const grainOrder = (st && (st.grain_order === 1 || st.grain_order === 2)) ? st.grain_order : 1;
+    const arms = (Array.isArray(st.arms) ? st.arms : []).map((a, idx) => normalizeArm(a, idx, seen, grainOrder));
     return {
       ...st,
+      grain_order: grainOrder,
       arms,
       is_2x2: this._isTwoByTwo(arms),
     };
@@ -312,7 +320,7 @@ class StudyStore {
     return hit;
   }
 
-  createStudy({ name, description = '', arms = null, template = null, targetN = 3, clip = '', grain = 1 } = {}) {
+  createStudy({ name, description = '', arms = null, template = null, targetN = 3, clip = '', grain = LEVELS.SENSOR_PARITY_DEFAULTS.grain } = {}) {
     const doc = this._loadDoc();
     const id = `study_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const rawArms = Array.isArray(arms)
@@ -332,6 +340,7 @@ class StudyStore {
       name: String(name || 'New Study').replace(/[\r\n`]+/g, ' ').trim().slice(0, 80),
       description: String(description || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 240),
       created_at: new Date().toISOString(),
+      grain_order: LEVELS.GRAIN_ORDER_VERSION,
       is_2x2: this._isTwoByTwo(cleanArms),
       arms: cleanArms,
     };
@@ -371,7 +380,8 @@ class StudyStore {
     if (!study) return null;
     if (study.arms.length >= 24) return null;
     const seen = new Set(study.arms.map((a) => a.id));
-    const arm = normalizeArm(armSpec, study.arms.length, seen);
+    const studyOrder = (study.grain_order === 1 || study.grain_order === 2) ? study.grain_order : 1;
+    const arm = normalizeArm(armSpec, study.arms.length, seen, studyOrder);
     study.arms.push(arm);
     study.is_2x2 = this._isTwoByTwo(study.arms);
     this._saveDoc(doc);
@@ -487,8 +497,9 @@ function summarizeStudy(study, runItems, calibration) {
         : fallbackAtRest;
       if (atRest == null) continue;
       const physParts = typeof r.physics === 'string' ? r.physics.split('/') : [];
-      const fl = physParts.length === 5 && physParts[0] !== '-' ? parsePhysicsLevel(physParts[0]) : arm.physics_levels.phys_flicker;
-      const ae = physParts.length === 5 && physParts[1] !== '-' ? parsePhysicsLevel(physParts[1]) : arm.physics_levels.phys_aeawb;
+      const rOrder = (r.grain_order === 1 || r.grain_order === 2) ? r.grain_order : LEVELS.buildGrainOrder(r.build_ver);
+      const fl = physParts.length === 5 && physParts[0] !== '-' ? parsePhysicsLevel(physParts[0], rOrder) : arm.physics_levels.phys_flicker;
+      const ae = physParts.length === 5 && physParts[1] !== '-' ? parsePhysicsLevel(physParts[1], rOrder) : arm.physics_levels.phys_aeawb;
       calibrationSamples.push({
         label: r.label,
         arm_id: arm.id,
@@ -500,13 +511,17 @@ function summarizeStudy(study, runItems, calibration) {
       });
     }
 
+    const studyGrainOrder = (study && (study.grain_order === 1 || study.grain_order === 2)) ? study.grain_order : 1;
+    const armGrain = normalizeGrain(arm.grain, studyGrainOrder === 1 ? 1 : LEVELS.SENSOR_PARITY_DEFAULTS.grain);
     const metricRuns = eligible.length ? eligible : nonIneligible;
     return {
       ...arm,
       label: arm.label || arm.name,
       physics_vector: levelsToVector(arm.physics_levels),
-      grain: normalizeGrain(arm.grain, 1),
-      grain_label: grainLabel(arm.grain),
+      physics_labels: LEVELS.formatPhysicsLabels(arm.physics_levels),
+      grain: armGrain,
+      grain_order: studyGrainOrder,
+      grain_label: grainLabel(armGrain, studyGrainOrder),
       total_runs: runs.length,
       eligible_n: eligible.length,
       pass_n: passN,
@@ -605,11 +620,13 @@ function renderStudyMarkdown(summary) {
   const fmtN = (v, d = 3, suf = '') => (typeof v === 'number' && Number.isFinite(v) ? `${v.toFixed(d)}${suf}` : '—');
   const safeTitle = String(st.name || 'Study Summary').replace(/[\r\n`]+/g, ' ').trim();
   const safeIdStr = String(st.id || 'study').replace(/[\r\n`]+/g, '').trim();
+  const studyGrainOrder = (st && (st.grain_order === 1 || st.grain_order === 2)) ? st.grain_order : 1;
   const lines = [
     `# ${safeTitle}`,
     '',
     `- **Study ID:** \`${safeIdStr}\``,
     `- **Exported:** ${summary.exported_at || new Date().toISOString()}`,
+    `- **Scale:** 0=${LEVELS.GRADED_LABELS[0]} · 1=${LEVELS.GRADED_LABELS[1]} · 2=${LEVELS.GRADED_LABELS[2]} · 3=${LEVELS.GRADED_LABELS[3]} (grain order v${studyGrainOrder}${studyGrainOrder === 1 ? ', legacy pre-swap' : ''})`,
     `- **Progress:** ${p.eligible_n}/${p.target_n} eligible (${p.completed_arms}/${p.total_arms} arms complete)`,
     `- **Excluded runs:** ${p.excluded_total} total (${p.excluded_doc_expired} Document Expired, ${p.excluded_callback_denied} Callback / Access Denied)`,
     '',
@@ -627,11 +644,14 @@ function renderStudyMarkdown(summary) {
     if (arm.doc_expired_excluded) exclParts.push(`${arm.doc_expired_excluded} exp`);
     if (arm.callback_denied_excluded) exclParts.push(`${arm.callback_denied_excluded} cb`);
     const vec = Array.isArray(arm.physics_vector) ? arm.physics_vector : levelsToVector(arm.physics_levels);
+    const physLabeled = `\`${vec.join('/')}\` (${LEVELS.formatPhysicsLabels(vec)})`;
+    const gOrder = (arm.grain_order === 1 || arm.grain_order === 2) ? arm.grain_order : studyGrainOrder;
+    const gLbl = arm.grain_label || grainLabel(arm.grain, gOrder);
     lines.push('| ' + [
       mdCell(arm.label || arm.name),
       mdCell(arm.clip || '—'),
-      `\`${vec.join('/')}\``,
-      mdCell(`${arm.grain} (${arm.grain_label})`),
+      physLabeled,
+      mdCell(`${arm.grain} (${gLbl})`),
       passStr,
       ciStr,
       exclParts.length ? exclParts.join(', ') : '0',

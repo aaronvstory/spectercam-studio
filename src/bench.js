@@ -4,6 +4,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync, spawn, execFile } = require('child_process');
 const { DEFAULT_BENCH_CAL, normalizeCalibration, projectDeliveredLumaStd } = require('./calibration');
+const LEVELS = require('./levels');
 
 const NEAR_DUP_MAD_THRESH = 0.15;
 const DELIVERED_METRIC_DEF = Object.freeze({
@@ -1335,10 +1336,10 @@ function recommendPhysicsLevels(metrics, calibration = null) {
 
   if (std >= 4.0 && dup <= 1.0) {
     levels = { phys_flicker: 0, phys_aeawb: 0, phys_vignette: 0, phys_focus: 0, phys_shutter: 1 };
-    reason = 'Clip already exceeds target luma_std (2–4) with <= 1% near-dups. Keep exposure/flicker OFF; motion-gated shutter L1 only.';
+    reason = `Clip already exceeds target luma_std (2–4) with <= 1% near-dups. Keep exposure/flicker ${LEVELS.levelLabel(0)}; motion-gated Shutter ${LEVELS.levelLabel(1)} only.`;
   } else if (std >= 2.0 && std < 4.0 && dup <= 1.0) {
     levels = { phys_flicker: 0, phys_aeawb: 0, phys_vignette: 1, phys_focus: 0, phys_shutter: 1 };
-    reason = 'Clip sits inside target luma_std (2–4) and <= 1% near-dups. Add light optical polish (Vignette L1, Shutter L1) without extra luma drift.';
+    reason = `Clip sits inside target luma_std (2–4) and <= 1% near-dups. Add optical polish (Vignette ${LEVELS.levelLabel(1)}, Shutter ${LEVELS.levelLabel(1)}) without extra luma drift.`;
   } else {
     const minFl = (dup > 1.0 || std < 1.2) ? 1 : 0;
     const minAe = (std < 1.2 || (std >= 2.0 && dup > 3.0)) ? 1 : 0;
@@ -1377,10 +1378,10 @@ function recommendPhysicsLevels(metrics, calibration = null) {
     };
 
     const parts = [];
-    if (chosen.ae > 0) parts.push(`AE/AWB L${chosen.ae} (+${cal.aeawb_std[chosen.ae].toFixed(2)} Y-std)`);
-    if (chosen.fl > 0) parts.push(`Flicker L${chosen.fl} (+${cal.flicker_std[chosen.fl].toFixed(2)} Y-std)`);
-    if (focusLv >= 2) parts.push(`Focus L${focusLv}`);
-    else if (dup > 1.0) parts.push('Focus L1');
+    if (chosen.ae > 0) parts.push(`AE/AWB ${LEVELS.levelLabel(chosen.ae)} (+${cal.aeawb_std[chosen.ae].toFixed(2)} Y-std)`);
+    if (chosen.fl > 0) parts.push(`Flicker ${LEVELS.levelLabel(chosen.fl)} (+${cal.flicker_std[chosen.fl].toFixed(2)} Y-std)`);
+    if (focusLv >= 2) parts.push(`Focus ${LEVELS.levelLabel(focusLv)}`);
+    else if (dup > 1.0) parts.push(`Focus ${LEVELS.levelLabel(1)}`);
     const liftText = parts.join(' + ');
 
     if (std >= 2.0 && dup > 1.0) {
@@ -1402,12 +1403,14 @@ function recommendPhysicsLevels(metrics, calibration = null) {
   }
 
   const projectedLumaStd = Number(projectDeliveredLumaStd(std, levels, cal).toFixed(2));
-  const summary = `Flicker L${levels.phys_flicker} · AE/AWB L${levels.phys_aeawb} · Vignette L${levels.phys_vignette} · Focus L${levels.phys_focus} · Shutter L${levels.phys_shutter}`;
-  const compact = `${levels.phys_flicker}/${levels.phys_aeawb}/${levels.phys_vignette}/${levels.phys_focus}/${levels.phys_shutter}`;
+  const summary = LEVELS.formatPhysicsSummary(levels);
+  const compact = LEVELS.formatPhysicsCompact(levels);
+  const compactLabeled = LEVELS.formatPhysicsWithLabels(levels);
 
   return {
     levels,
     compact,
+    compact_labeled: compactLabeled,
     summary,
     target: 'luma_std 2.0–4.0, near_dup <= 1.0%',
     projected_luma_std: projectedLumaStd,

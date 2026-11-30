@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const LEVELS = require('./levels');
 
 const CSV_FIELDS = [
   'timestamp', 'label', 'build_ver', 'engine_text_sha8', 'engine_mode',
@@ -345,8 +346,22 @@ class RunStore {
       '|' + hdr.map(() => '---').join('|') + '|',
     ];
     for (const r of rows) {
-      const tun = `${r.poolguard || '-'}/${r.coltag || '-'}/${r.lowlat || '-'}/${r.grain || '-'}/${r.mirror || '-'}`;
-      const phys = `${r.phys_flicker || '-'}/${r.phys_aeawb || '-'}/${r.phys_vignette || '-'}/${r.phys_focus || '-'}/${r.phys_shutter || '-'}`;
+      const gOrder = LEVELS.buildGrainOrder(r.build_ver);
+      const grainCell = r.grain && r.grain !== '-'
+        ? LEVELS.formatLevelWithNum(r.grain, { grain: true, grainOrder: gOrder })
+        : '-';
+      const tun = `${r.poolguard || '-'}/${r.coltag || '-'}/${r.lowlat || '-'}/${grainCell}/${r.mirror || '-'}`;
+      const hasPhys = [r.phys_flicker, r.phys_aeawb, r.phys_vignette, r.phys_focus, r.phys_shutter].some((v) => v && v !== '-');
+      const physDef = gOrder === 1 ? 0 : 1;
+      const phys = hasPhys
+        ? LEVELS.formatPhysicsWithLabels({
+            phys_flicker: LEVELS.parseDeviceLevel(r.phys_flicker, physDef) ?? 0,
+            phys_aeawb: LEVELS.parseDeviceLevel(r.phys_aeawb, physDef) ?? 0,
+            phys_vignette: LEVELS.parseDeviceLevel(r.phys_vignette, physDef) ?? 0,
+            phys_focus: LEVELS.parseDeviceLevel(r.phys_focus, physDef) ?? 0,
+            phys_shutter: LEVELS.parseDeviceLevel(r.phys_shutter, physDef) ?? 0,
+          })
+        : '-/-/-/-/-';
       const srcStr = r.source_path && r.source_path !== '-' && r.source_path !== 'none'
         ? `${r.source_mode || ''} ${path.basename(r.source_path)} (${(r.source_sha1 || '').slice(0, 8)})`.trim()
         : (r.clip_name || '-');

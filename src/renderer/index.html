@@ -14,7 +14,7 @@
     <div class="brand">
       <span class="brand-mark" data-icon="aperture" data-size="15"></span>
       <span class="brand-name">SpecterCam Studio</span>
-      <span class="brand-ver num" id="top_ver">v1.7.0</span>
+      <span class="brand-ver num" id="top_ver">v1.8.0</span>
     </div>
 
     <!-- Live Proxy Indicator Chip -->
@@ -139,7 +139,7 @@
 
       <div class="updater-box" id="updater_box">
         <div class="updater-row">
-          <span class="updater-ver num" id="side_ver">v1.7.0</span>
+          <span class="updater-ver num" id="side_ver">v1.8.0</span>
           <button class="link-btn" id="btn_check_update" type="button">Check for Updates</button>
         </div>
         <div class="updater-msg" id="updater_msg" hidden></div>
@@ -665,22 +665,22 @@
         <div class="panel-head">
           <div>
             <h2>Create Study (Named Arms)</h2>
-            <p class="panel-sub">Define any study as a list of named arms with <code>label</code>, <code>clip</code>, <code>physics[5]</code> (0–3), and <code>grain</code> (0=Off, 1=Bal, 2=Light, 3=Strong).</p>
+            <p class="panel-sub">Define any study as a list of named arms with <code>label</code>, <code>clip</code>, <code>physics[5]</code> (0–3: Off / Low / Medium / High), and <code>grain</code> (0–3: Off / Low / Medium / High — Medium is the calibrated level.).</p>
           </div>
           <div class="page-actions">
             <button class="btn btn-compact" id="btn_tpl_2x2" type="button">Template: 2×2</button>
-            <button class="btn btn-compact" id="btn_tpl_ablation" type="button">Template: 5-Arm Ablation (L2)</button>
+            <button class="btn btn-compact" id="btn_tpl_ablation" type="button">Template: 5-Arm Ablation (Medium)</button>
             <button class="btn btn-compact" id="btn_tpl_custom" type="button">Template: Content Compare</button>
           </div>
         </div>
         <div class="study-new-form">
           <div class="field">
             <label class="field-lbl" for="study_new_name">Study Name</label>
-            <input class="inp" type="text" id="study_new_name" placeholder="e.g. 5-Arm Physics Ablation (L2)">
+            <input class="inp" type="text" id="study_new_name" placeholder="e.g. 5-Arm Physics Ablation (Medium)">
           </div>
           <div class="field" style="flex:1.4">
             <label class="field-lbl" for="study_new_desc">Description (Optional)</label>
-            <input class="inp" type="text" id="study_new_desc" placeholder="e.g. Isolate each physics toggle at Level 2 on the same clip">
+            <input class="inp" type="text" id="study_new_desc" placeholder="e.g. Isolate each physics toggle at Medium on the same clip">
           </div>
         </div>
         <div class="arm-builder-wrap">
@@ -690,12 +690,12 @@
                 <th>Arm Label</th>
                 <th>Clip</th>
                 <th style="width:56px">N</th>
-                <th style="width:46px" title="Flicker (0-3)">Fl</th>
-                <th style="width:46px" title="AE/AWB (0-3)">AE</th>
-                <th style="width:46px" title="Vignette (0-3)">Vi</th>
-                <th style="width:46px" title="Focus (0-3)">Fo</th>
-                <th style="width:46px" title="Shutter (0-3)">Sh</th>
-                <th style="width:104px">Grain</th>
+                <th style="width:82px" title="Flicker (0=Off, 1=Low, 2=Medium, 3=High)">Fl</th>
+                <th style="width:82px" title="AE/AWB (0=Off, 1=Low, 2=Medium, 3=High)">AE</th>
+                <th style="width:82px" title="Vignette (0=Off, 1=Low, 2=Medium, 3=High)">Vi</th>
+                <th style="width:82px" title="Focus (0=Off, 1=Low, 2=Medium, 3=High)">Fo</th>
+                <th style="width:82px" title="Shutter (0=Off, 1=Low, 2=Medium, 3=High)">Sh</th>
+                <th style="width:118px" title="Medium is the calibrated level.">Grain</th>
                 <th style="width:32px"></th>
               </tr>
             </thead>
@@ -1312,7 +1312,7 @@
         <div class="set-group-head">Software Updates</div>
         <div class="set-body update-modal-row">
           <div>
-            <b id="modal_upd_ver">SpecterCam Studio v1.7.0</b>
+            <b id="modal_upd_ver">SpecterCam Studio v1.8.0</b>
             <div class="field-hint" id="modal_upd_status">Checks GitHub Releases (aaronvstory/spectercam-studio) with staged Restart &amp; Update.</div>
           </div>
           <div class="update-modal-btns">
@@ -1366,6 +1366,7 @@
 
 <div class="toasts" id="toasts"></div>
 
+<script src="../levels.js"></script>
 <script src="icons.js"></script>
 <script src="app.js"></script>
 </body>

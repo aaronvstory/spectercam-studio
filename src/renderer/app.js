@@ -3,6 +3,7 @@
 (function () {
   const $ = (id) => document.getElementById(id);
   const api = window.studio;
+  const L = window.StudioLevels;
 
   const S = {
     meta: null,
@@ -677,21 +678,34 @@
         </div>
       `;
 
-      const flagLabel = (name, val) => {
-        const isOn = val === '1' || val === '2' || val === '3';
-        const txt = val === '0' ? 'OFF' : (val === '1' ? 'ON' : (val === '2' || val === '3' ? `Lv ${val}` : val));
+      const flagLabel = (name, val, defaultOn = true) => {
+        const isOn = val === '1' || (defaultOn && val === 'def');
+        const isOff = val === '0' || (!defaultOn && val === 'def');
+        const txt = isOff ? 'Off' : (isOn ? 'On' : (val || '—'));
         return `<span class="flag-chip${isOn ? ' on' : ''}">${name}: ${esc(txt)}</span>`;
       };
+      const devGrainOrder = L.deviceGrainOrder(d);
       const grainChip = (val) => {
-        const gNum = parseDeviceGrain(val);
-        const txt = gNum !== null ? fmtGrain(gNum) : esc(val || '—');
-        return `<span class="flag-chip${gNum > 0 ? ' on' : ''}">Grain: ${esc(txt)}</span>`;
+        const gNum = parseDeviceGrain(val, devGrainOrder);
+        const txt = gNum !== null ? fmtGrain(gNum, devGrainOrder) : esc(val || '—');
+        return `<span class="flag-chip${gNum > 0 ? ' on' : ''}" title="${esc(L.GRAIN_HELP_TEXT)}">Grain: ${esc(txt)}</span>`;
       };
       const physLabel = (name, val) => {
-        const isOn = val === '1' || val === '2' || val === '3';
-        const txt = isOn ? `Lv ${val}` : (val === '0' || val === 'def' ? 'OFF' : val);
-        return `<span class="flag-chip${isOn ? ' on' : ''}">${name}: ${esc(txt)}</span>`;
+        const lv = parseDevicePhysLevel(val, devGrainOrder);
+        const txt = lv !== null ? fmtPhysLv(lv) : esc(val || '—');
+        return `<span class="flag-chip${lv > 0 ? ' on' : ''}">${name}: ${esc(txt)}</span>`;
       };
+      const presetState = L.matchesPreset(d);
+      const presetBadge = presetState === 'defaults'
+        ? '<span class="badge-st badge-pass">Matches: Defaults</span>'
+        : (presetState === 'stock'
+          ? '<span class="badge-st badge-ctrl">Matches: Stock (A/B)</span>'
+          : '<span class="badge-st badge-dim">Custom</span>');
+      const defLevelsJson = esc(JSON.stringify({ phys_flicker: 1, phys_aeawb: 1, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 }));
+      const stockLevelsJson = esc(JSON.stringify({ phys_flicker: 0, phys_aeawb: 0, phys_vignette: 0, phys_focus: 0, phys_shutter: 0 }));
+      const defFlagsJson = esc(JSON.stringify({ poolguard: 1, coltag: 1, lowlat: 1, mirror: 0 }));
+      const stockFlagsJson = esc(JSON.stringify({ poolguard: 1, coltag: 1, lowlat: 1 }));
+      const defGrainVal = devGrainOrder === 1 ? 1 : L.SENSOR_PARITY_DEFAULTS.grain;
 
       stepCard.innerHTML = `
         <div class="dev-live-top">
@@ -708,18 +722,26 @@
           <span>bubble: ${esc(d.svc_bubble || 'idle')}</span>
         </div>
         <div class="dev-flags">
-          ${flagLabel('PoolGuard', d.poolguard)}
-          ${flagLabel('ColorTag', d.coltag)}
-          ${flagLabel('LowLat', d.lowlat)}
+          ${flagLabel('Leak guard', d.poolguard, true)}
+          ${flagLabel('Color sync', d.coltag, true)}
+          ${flagLabel('Fast decode', d.lowlat, true)}
           ${grainChip(d.grain)}
-          ${flagLabel('Mirror', d.mirror)}
+          ${flagLabel('Mirror', d.mirror, false)}
         </div>
-        <div class="dev-flags" style="margin-top:6px">
+        <div class="field-hint" style="margin:4px 0 6px">${esc(L.GRAIN_HELP_TEXT)}</div>
+        <div class="dev-flags">
           ${physLabel('Flicker', d.phys_flicker || 'def')}
           ${physLabel('AE/AWB', d.phys_aeawb || 'def')}
           ${physLabel('Vignette', d.phys_vignette || 'def')}
           ${physLabel('Focus', d.phys_focus || 'def')}
           ${physLabel('Shutter', d.phys_shutter || 'def')}
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px">
+          ${presetBadge}
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-compact${presetState === 'defaults' ? '' : ' btn-primary'}" type="button" data-apply-levels="${defLevelsJson}" data-apply-grain="${defGrainVal}" data-apply-grain-order="${devGrainOrder}" data-apply-flags="${defFlagsJson}" data-apply-label="defaults" title="Sensor-parity defaults: all 5 physics Low, grain Medium, correctness flags On, mirror Off">${presetState === 'defaults' ? 'Defaults ✓' : 'Restore Defaults'}</button>
+            <button class="btn btn-compact" type="button" data-apply-levels="${stockLevelsJson}" data-apply-grain="0" data-apply-grain-order="${devGrainOrder}" data-apply-flags="${stockFlagsJson}" data-apply-label="stock (A/B)" title="A/B baseline: all 5 physics and grain Off">${presetState === 'stock' ? 'Stock ✓' : 'Reset to Stock'}</button>
+          </div>
         </div>
         <div class="mode-callout ${d.has_dumper ? 'dev' : 'keyed'}">
           ${d.has_dumper
@@ -1415,52 +1437,39 @@
   }
 
   // ==================== PRE-RUN CLIP GATE & LEVEL SUGGESTION ====================
-  const PHYS_META = [
-    { key: 'phys_flicker', label: 'Flicker' },
-    { key: 'phys_aeawb', label: 'AE/AWB' },
-    { key: 'phys_vignette', label: 'Vignette' },
-    { key: 'phys_focus', label: 'Focus' },
-    { key: 'phys_shutter', label: 'Shutter' },
-  ];
+  const PHYS_META = L.PHYSICS_META;
 
-  function parseDevicePhysLevel(raw) {
-    if (raw === null || raw === undefined || raw === '' || raw === '-') return null;
-    if (raw === 'def') return 0;
-    const n = Number(raw);
-    return Number.isFinite(n) ? Math.max(0, Math.min(3, Math.round(n))) : null;
+  function parseDevicePhysLevel(raw, grainOrder = null) {
+    const gOrder = grainOrder || L.deviceGrainOrder(S.device);
+    return L.parseDeviceLevel(raw, gOrder === 1 ? 0 : 1);
   }
 
   function fmtPhysLv(v) {
-    if (v === null || v === undefined) return '—';
-    return v > 0 ? `L${v}` : 'OFF';
+    return L.levelLabel(v);
   }
 
   function compactLevels(lv) {
-    return PHYS_META.map((m) => Number(lv && lv[m.key]) || 0).join('/');
+    return L.formatPhysicsCompact(lv);
   }
 
-  const GRAIN_NAMES = { 0: 'Off', 1: 'Balanced', 2: 'Light', 3: 'Strong' };
-
-  function fmtGrain(v) {
-    if (v === null || v === undefined || v === '' || v === '-') return '—';
-    const n = v === 'def' ? 1 : Number(v);
-    return Number.isFinite(n) ? (GRAIN_NAMES[n] || `G${n}`) : String(v);
+  function fmtGrain(v, grainOrder = null) {
+    const gOrder = grainOrder || L.deviceGrainOrder(S.device);
+    return L.grainLabel(v, { grainOrder: gOrder });
   }
 
-  function parseDeviceGrain(raw) {
-    if (raw === null || raw === undefined || raw === '' || raw === '-') return null;
-    if (raw === 'def') return 1;
-    const n = Number(raw);
-    return Number.isFinite(n) ? Math.max(0, Math.min(3, Math.round(n))) : null;
+  function parseDeviceGrain(raw, grainOrder = null) {
+    const gOrder = grainOrder || L.deviceGrainOrder(S.device);
+    return L.parseDeviceLevel(raw, gOrder === 1 ? 1 : L.SENSOR_PARITY_DEFAULTS.grain);
   }
 
-  function deviceMatchesLevels(levels, grain = null) {
+  function deviceMatchesLevels(levels, grain = null, grainOrder = L.GRAIN_ORDER_VERSION) {
     if (!S.device || !S.device.online || !levels) return false;
     const physOk = PHYS_META.every((m) => parseDevicePhysLevel(S.device[m.key]) === (Number(levels[m.key]) || 0));
     if (!physOk) return false;
     if (grain !== null && grain !== undefined && grain !== '' && Number.isFinite(Number(grain))) {
-      const wantG = Math.max(0, Math.min(3, Math.round(Number(grain))));
-      if (parseDeviceGrain(S.device.grain) !== wantG) return false;
+      const devOrder = L.deviceGrainOrder(S.device);
+      const wantG = L.translateGrain(grain, grainOrder, devOrder);
+      if (parseDeviceGrain(S.device.grain, devOrder) !== wantG) return false;
     }
     return true;
   }
@@ -1481,7 +1490,7 @@
     return S.clipGateScore.luma_std;
   }
 
-  async function applyPhysicsLevelsFlow(levels, sourceLabel = 'recommended', grain = null) {
+  async function applyPhysicsLevelsFlow(levels, sourceLabel = 'recommended', grain = null, opts = {}) {
     if (S.applyingPhysics) return null;
     if (!S.settings.ip) {
       toast('Configure your iPhone IP in Settings before applying physics levels.', { tone: 'bad', ms: 4200 });
@@ -1489,12 +1498,15 @@
       return null;
     }
     S.applyingPhysics = true;
+    const devOrder = L.deviceGrainOrder(S.device);
+    const srcOrder = (opts && (opts.grainOrder === 1 || opts.grainOrder === 2)) ? opts.grainOrder : L.GRAIN_ORDER_VERSION;
     const hasGrain = grain !== null && grain !== undefined && grain !== '' && Number.isFinite(Number(grain));
-    const grainNum = hasGrain ? Math.max(0, Math.min(3, Math.round(Number(grain)))) : null;
-    const compact = compactLevels(levels) + (grainNum !== null ? ` · grain=${fmtGrain(grainNum)}` : '');
+    const grainNum = hasGrain ? L.translateGrain(grain, srcOrder, devOrder) : null;
+    const flags = (opts && opts.flags && typeof opts.flags === 'object') ? opts.flags : undefined;
+    const compact = compactLevels(levels) + (grainNum !== null ? ` · grain=${fmtGrain(grainNum, devOrder)}` : '');
     const dismiss = toast(`Writing ${compact} to iPhone...`, { ms: 10000 });
     try {
-      const res = await api.applyPhysicsLevels({ ip: S.settings.ip, sshKey: S.settings.sshKey, levels, grain: grainNum });
+      const res = await api.applyPhysicsLevels({ ip: S.settings.ip, sshKey: S.settings.sshKey, levels, grain: grainNum, flags });
       dismiss();
       if (!res || !res.ok) {
         const err = (res && res.error) || 'Could not apply physics levels to iPhone.';
@@ -1506,6 +1518,11 @@
         for (const m of PHYS_META) S.device[m.key] = String(res.readback[m.key]);
         if (grainNum !== null && res.readback.grain !== undefined) {
           S.device.grain = String(res.readback.grain);
+        }
+        if (flags) {
+          for (const fk of ['poolguard', 'coltag', 'lowlat', 'mirror']) {
+            if (res.readback[fk] !== undefined) S.device[fk] = String(res.readback[fk]);
+          }
         }
         renderDeviceUI();
       } else {
@@ -2315,13 +2332,16 @@
       ? m.source_sha1.slice(0, 12)
       : (m.clip_sha8 || '—');
 
+    const hasBuildVer = /^v?\d+\.\d+\.\d+/.test(String(m.build_ver || '').trim());
+    const mGrainOrder = hasBuildVer
+      ? L.buildGrainOrder(m.build_ver)
+      : ((rA && (rA.grain_order === 1 || rA.grain_order === 2)) ? rA.grain_order : L.GRAIN_ORDER_VERSION);
     const physChips = PHYS_META.map((p) => {
-      const v = m[p.key];
-      const on = v && v !== '0' && v !== '-' && v !== 'def';
-      return `<span class="flag-chip${on ? ' on' : ''}">${p.label}: ${on ? `L${esc(v)}` : 'OFF'}</span>`;
+      const lv = parseDevicePhysLevel(m[p.key], mGrainOrder);
+      return `<span class="flag-chip${lv > 0 ? ' on' : ''}">${p.label}: ${esc(fmtPhysLv(lv))}</span>`;
     }).join('');
-    const gNum = parseDeviceGrain(m.grain);
-    const grainChip = `<span class="flag-chip${gNum > 0 ? ' on' : ''}">Grain: ${esc(gNum !== null ? fmtGrain(gNum) : (m.grain || '—'))}</span>`;
+    const gNum = parseDeviceGrain(m.grain, mGrainOrder);
+    const grainChip = `<span class="flag-chip${gNum > 0 ? ' on' : ''}" title="${esc(L.GRAIN_HELP_TEXT)}">Grain: ${esc(gNum !== null ? fmtGrain(gNum, mGrainOrder) : (m.grain || '—'))}</span>`;
 
     slot.innerHTML = `
       <div class="panel">
@@ -3016,29 +3036,24 @@
         <div class="kv-box" style="grid-column:1/-1"><span>Active Source</span><b>${esc(row.source_mode && row.source_mode !== '-' ? `${row.source_mode} · ` : '')}${esc(row.source_path && row.source_path !== '-' && row.source_path !== 'none' ? row.source_path.split('/').pop() : (row.clip_name || '—'))} (${esc(row.source_sha1 && row.source_sha1 !== '-' && row.source_sha1 !== 'none' ? row.source_sha1.slice(0, 12) : (row.clip_sha8 || '—'))})</b></div>
         <div class="kv-box" style="grid-column:1/-1"><span>Pipeline Flags</span><div class="dev-flags" style="margin-top:6px">${
           [
-            ['PoolGuard', row.poolguard],
-            ['ColorTag', row.coltag],
-            ['LowLat', row.lowlat],
+            ['Leak guard', row.poolguard],
+            ['Color sync', row.coltag],
+            ['Fast decode', row.lowlat],
             ['Grain', row.grain],
             ['Mirror', row.mirror],
           ].map(([k, v]) => {
             if (k === 'Grain') {
-              const gn = parseDeviceGrain(v);
-              return `<span class="flag-chip${gn > 0 ? ' on' : ''}">Grain: ${esc(gn !== null ? fmtGrain(gn) : (v || '—'))}</span>`;
+              const rOrder = L.buildGrainOrder(row.build_ver);
+              const gn = parseDeviceGrain(v, rOrder);
+              return `<span class="flag-chip${gn > 0 ? ' on' : ''}" title="${esc(L.GRAIN_HELP_TEXT)}">Grain: ${esc(gn !== null ? fmtGrain(gn, rOrder) : (v || '—'))}</span>`;
             }
-            return `<span class="flag-chip${v === '1' ? ' on' : ''}">${k}: ${v === '1' ? 'ON' : (v === '0' ? 'OFF' : esc(v || '—'))}</span>`;
+            return `<span class="flag-chip${v === '1' ? ' on' : ''}">${k}: ${v === '1' ? 'On' : (v === '0' ? 'Off' : esc(v || '—'))}</span>`;
           }).join('')
         }</div></div>
-        <div class="kv-box" style="grid-column:1/-1"><span>Camera Physics (0–3)</span><div class="dev-flags" style="margin-top:6px">${
-          [
-            ['Flicker', row.phys_flicker],
-            ['AE/AWB', row.phys_aeawb],
-            ['Vignette', row.phys_vignette],
-            ['Focus', row.phys_focus],
-            ['Shutter', row.phys_shutter],
-          ].map(([k, v]) => {
-            const on = v && v !== '0' && v !== '-' && v !== 'def';
-            return `<span class="flag-chip${on ? ' on' : ''}">${k}: ${on ? `L${esc(v)}` : 'OFF'}</span>`;
+        <div class="kv-box" style="grid-column:1/-1"><span>Camera Physics</span><div class="dev-flags" style="margin-top:6px">${
+          PHYS_META.map((p) => {
+            const lv = parseDevicePhysLevel(row[p.key], L.buildGrainOrder(row.build_ver));
+            return `<span class="flag-chip${lv > 0 ? ' on' : ''}">${p.label}: ${esc(fmtPhysLv(lv))}</span>`;
           }).join('')
         }</div></div>
       </div>
@@ -3161,19 +3176,20 @@
     const tgt = sumArm ? sumArm.target_n : a.targetN;
     const wilTxt = sumArm && sumArm.wilson && sumArm.wilson.n > 0 ? ` · Pass ${sumArm.wilson.text}` : '';
     const lv = (sumArm && sumArm.physics_levels) || a.physicsLevels;
-    const gr = (sumArm && sumArm.grain !== undefined) ? sumArm.grain : (a.grain !== undefined ? a.grain : 1);
+    const armOrder = (sumArm && sumArm.grain_order) || a.grainOrder || L.GRAIN_ORDER_VERSION;
+    const gr = (sumArm && sumArm.grain !== undefined) ? sumArm.grain : (a.grain !== undefined ? a.grain : L.SENSOR_PARITY_DEFAULTS.grain);
     const clipTxt = (sumArm && sumArm.clip) || a.clip || '';
-    const matched = deviceMatchesLevels(lv, gr);
+    const matched = deviceMatchesLevels(lv, gr, armOrder);
     const applyPayload = esc(JSON.stringify(lv));
 
     el.hidden = false;
     el.innerHTML = `
       <div class="study-active-copy">
         <b>Active Study Arm: ${esc(a.armName)} (${elig}/${tgt} eligible${esc(wilTxt)})</b>
-        <span class="num">${clipTxt ? `Clip: ${esc(clipTxt)} · ` : ''}Physics ${esc(compactLevels(lv))} · Grain ${esc(fmtGrain(gr))}${matched ? ' (matches iPhone ✓)' : ''}</span>
+        <span class="num">${clipTxt ? `Clip: ${esc(clipTxt)} · ` : ''}Physics ${esc(L.formatPhysicsWithLabels(lv))} · Grain ${esc(L.formatLevelWithNum(gr, { grain: true, grainOrder: armOrder }))}${matched ? ' (matches iPhone ✓)' : ''}</span>
       </div>
       <div class="study-active-actions">
-        <button class="btn btn-compact${matched ? '' : ' btn-primary'}" type="button" data-apply-levels="${applyPayload}" data-apply-grain="${gr}" data-apply-label="${esc(a.armName)}">${matched ? 'Vector Applied ✓' : 'Apply Arm Vector'}</button>
+        <button class="btn btn-compact${matched ? '' : ' btn-primary'}" type="button" data-apply-levels="${applyPayload}" data-apply-grain="${gr}" data-apply-grain-order="${armOrder}" data-apply-label="${esc(a.armName)}">${matched ? 'Vector Applied ✓' : 'Apply Arm Vector'}</button>
         <button class="btn btn-compact" id="btn_study_banner_back" type="button">View Study</button>
         <button class="btn btn-compact btn-ghost" id="btn_study_banner_exit" type="button">Exit Arm</button>
       </div>
@@ -3201,7 +3217,8 @@
       clip: arm.clip || '',
       targetN: arm.target_n,
       physicsLevels: arm.physics_levels,
-      grain: arm.grain !== undefined ? arm.grain : 1,
+      grain: arm.grain !== undefined ? arm.grain : L.SENSOR_PARITY_DEFAULTS.grain,
+      grainOrder: arm.grain_order || (sum.study && sum.study.grain_order) || L.GRAIN_ORDER_VERSION,
     };
     syncRunLabel(nextLabelForArm(arm.id));
     renderActiveStudyBanner();
@@ -3248,8 +3265,9 @@
   function renderArmCardHtml(arm, studyId) {
     const w = arm.wilson || { k: 0, n: 0, p: null, low: null, high: null, text: '—' };
     const isActive = Boolean(S.activeStudyArm && S.activeStudyArm.studyId === studyId && S.activeStudyArm.armId === arm.id);
-    const armGrain = arm.grain !== undefined ? arm.grain : 1;
-    const matched = deviceMatchesLevels(arm.physics_levels, armGrain);
+    const armOrder = arm.grain_order || (S.studySummary && S.studySummary.study && S.studySummary.study.grain_order) || L.GRAIN_ORDER_VERSION;
+    const armGrain = arm.grain !== undefined ? arm.grain : (armOrder === 1 ? 1 : L.SENSOR_PARITY_DEFAULTS.grain);
+    const matched = deviceMatchesLevels(arm.physics_levels, armGrain, armOrder);
     const applyPayload = esc(JSON.stringify(arm.physics_levels));
     const statusCls = arm.complete ? 'badge-pass' : (arm.eligible_n > 0 ? 'badge-warn' : 'badge-dim');
     const statusTxt = arm.complete ? `Complete (${arm.eligible_n}/${arm.target_n})` : `${arm.eligible_n}/${arm.target_n} runs`;
@@ -3261,7 +3279,7 @@
     const physChips = PHYS_META.map((m) => {
       const v = Number(arm.physics_levels[m.key]) || 0;
       return `<span class="flag-chip${v > 0 ? ' on' : ''}">${m.label}: ${fmtPhysLv(v)}</span>`;
-    }).join('') + `<span class="flag-chip${armGrain > 0 ? ' on' : ''}">Grain: ${esc(fmtGrain(armGrain))}</span>`;
+    }).join('') + `<span class="flag-chip${armGrain > 0 ? ' on' : ''}" title="${esc(L.GRAIN_HELP_TEXT)}">Grain: ${esc(fmtGrain(armGrain, armOrder))}</span>`;
 
     const exclNotes = [];
     if (arm.doc_expired_excluded) exclNotes.push(`${arm.doc_expired_excluded} Doc Expired`);
@@ -3304,7 +3322,7 @@
         <div class="arm-runs-list">${runChips}</div>
 
         <div class="arm-card-actions">
-          <button class="btn btn-compact" type="button" data-apply-levels="${applyPayload}" data-apply-grain="${armGrain}" data-apply-label="${esc(arm.label || arm.name)}">${matched ? 'On iPhone ✓' : 'Apply Vector'}</button>
+          <button class="btn btn-compact" type="button" data-apply-levels="${applyPayload}" data-apply-grain="${armGrain}" data-apply-grain-order="${armOrder}" data-apply-label="${esc(arm.label || arm.name)}">${matched ? 'On iPhone ✓' : 'Apply Vector'}</button>
           <button class="btn btn-compact btn-primary" type="button" data-run-arm="${esc(arm.id)}">
             ${arm.complete ? 'Run Extra Session' : `Run Session ${arm.eligible_n + 1}/${arm.target_n}`}
           </button>
@@ -3510,7 +3528,7 @@
     const curveRow = (label, lv, benchVal, activeVal) => {
       const delta = activeVal - benchVal;
       const dStr = Math.abs(delta) < 0.005 ? '0.000' : `${delta >= 0 ? '+' : ''}${delta.toFixed(3)}`;
-      return `<tr><td>${label} L${lv}</td><td class="r num">${benchVal.toFixed(3)}</td><td class="r num"><b>${activeVal.toFixed(3)}</b></td><td class="r num">${dStr}</td></tr>`;
+      return `<tr><td>${label} ${esc(fmtPhysLv(lv))} (${lv})</td><td class="r num">${benchVal.toFixed(3)}</td><td class="r num"><b>${activeVal.toFixed(3)}</b></td><td class="r num">${dStr}</td></tr>`;
     };
 
     $('study_cal_body').innerHTML = `
@@ -4009,42 +4027,38 @@
       try {
         const levels = JSON.parse(btn.dataset.applyLevels);
         const grain = btn.dataset.applyGrain !== undefined && btn.dataset.applyGrain !== '' ? Number(btn.dataset.applyGrain) : null;
-        applyPhysicsLevelsFlow(levels, btn.dataset.applyLabel || 'recommended', grain);
+        const grainOrder = btn.dataset.applyGrainOrder !== undefined && btn.dataset.applyGrainOrder !== '' ? Number(btn.dataset.applyGrainOrder) : L.GRAIN_ORDER_VERSION;
+        const flags = btn.dataset.applyFlags ? JSON.parse(btn.dataset.applyFlags) : undefined;
+        applyPhysicsLevelsFlow(levels, btn.dataset.applyLabel || 'recommended', grain, { grainOrder, flags });
       } catch (_) {}
     });
 
     // Named-Arm Study Builder helpers
+    function gradedSelectHtml(attr, val, isGrain = false) {
+      const cur = Math.max(0, Math.min(3, Math.round(Number(val) || 0)));
+      const opts = L.GRADED_LABELS.map((lbl, i) => {
+        const suffix = isGrain && i === 2 ? ' (Calibrated)' : '';
+        return `<option value="${i}"${cur === i ? ' selected' : ''}>${i} · ${lbl}${suffix}</option>`;
+      }).join('');
+      return `<select class="inp sel sel-sm" data-b="${attr}"${isGrain ? ` title="${esc(L.GRAIN_HELP_TEXT)}"` : ''}>${opts}</select>`;
+    }
+
     function addBuilderArmRow(arm = {}) {
       const tb = $('study_builder_rows');
       if (!tb) return;
-      const pv = Array.isArray(arm.physics_levels)
-        ? arm.physics_levels
-        : [
-            arm.physics_levels ? arm.physics_levels.phys_flicker : 0,
-            arm.physics_levels ? arm.physics_levels.phys_aeawb : 0,
-            arm.physics_levels ? arm.physics_levels.phys_vignette : 0,
-            arm.physics_levels ? arm.physics_levels.phys_focus : 0,
-            arm.physics_levels ? arm.physics_levels.phys_shutter : 0,
-          ];
-      const gr = (arm.grain != null && arm.grain !== '' && Number.isFinite(Number(arm.grain))) ? Number(arm.grain) : 1;
+      const pv = L.levelsToArray(arm.physics_levels);
+      const gr = (arm.grain != null && arm.grain !== '' && Number.isFinite(Number(arm.grain))) ? Number(arm.grain) : L.SENSOR_PARITY_DEFAULTS.grain;
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td><input class="inp" data-b="label" value="${esc(arm.label || '')}" placeholder="e.g. Flicker L2 Only"></td>
+        <td><input class="inp" data-b="label" value="${esc(arm.label || '')}" placeholder="e.g. Flicker Medium Only"></td>
         <td><input class="inp" data-b="clip" value="${esc(arm.clip || '')}" placeholder="e.g. baseline_clip.mp4 or Below-band"></td>
         <td><input class="inp num inp-lv" data-b="target_n" type="number" min="1" max="50" value="${Number(arm.target_n) || 3}"></td>
-        <td><input class="inp num inp-lv" data-b="fl" type="number" min="0" max="3" value="${Number(pv[0]) || 0}"></td>
-        <td><input class="inp num inp-lv" data-b="ae" type="number" min="0" max="3" value="${Number(pv[1]) || 0}"></td>
-        <td><input class="inp num inp-lv" data-b="vi" type="number" min="0" max="3" value="${Number(pv[2]) || 0}"></td>
-        <td><input class="inp num inp-lv" data-b="fo" type="number" min="0" max="3" value="${Number(pv[3]) || 0}"></td>
-        <td><input class="inp num inp-lv" data-b="sh" type="number" min="0" max="3" value="${Number(pv[4]) || 0}"></td>
-        <td>
-          <select class="inp sel sel-sm" data-b="grain">
-            <option value="0"${gr === 0 ? ' selected' : ''}>0 · Off</option>
-            <option value="1"${gr === 1 ? ' selected' : ''}>1 · Balanced</option>
-            <option value="2"${gr === 2 ? ' selected' : ''}>2 · Light</option>
-            <option value="3"${gr === 3 ? ' selected' : ''}>3 · Strong</option>
-          </select>
-        </td>
+        <td>${gradedSelectHtml('fl', pv[0])}</td>
+        <td>${gradedSelectHtml('ae', pv[1])}</td>
+        <td>${gradedSelectHtml('vi', pv[2])}</td>
+        <td>${gradedSelectHtml('fo', pv[3])}</td>
+        <td>${gradedSelectHtml('sh', pv[4])}</td>
+        <td>${gradedSelectHtml('grain', gr, true)}</td>
         <td><button class="btn btn-ghost btn-icon btn-xs" data-b="del" type="button" title="Remove arm">×</button></td>
       `;
       tr.querySelector('[data-b="del"]').onclick = () => {
@@ -4057,31 +4071,33 @@
       const tb = $('study_builder_rows');
       if (!tb) return;
       tb.innerHTML = '';
+      const defG = L.SENSOR_PARITY_DEFAULTS.grain;
+      const med = L.levelLabel(2);
       if (kind === 'ablation') {
-        $('study_new_name').value = '5-Arm Physics Ablation (Level 2)';
-        $('study_new_desc').value = 'Five arms with one physics toggle at Level 2 and the rest OFF, same clip and grain.';
+        $('study_new_name').value = `5-Arm Physics Ablation (${med})`;
+        $('study_new_desc').value = `Five arms with one physics toggle at ${med} and the rest Off, same clip and grain (${L.GRAIN_HELP_TEXT}).`;
         [
-          { label: 'Flicker L2 Only', clip: 'Baseline clip', target_n: 3, physics_levels: [2, 0, 0, 0, 0], grain: 1 },
-          { label: 'AE/AWB L2 Only', clip: 'Baseline clip', target_n: 3, physics_levels: [0, 2, 0, 0, 0], grain: 1 },
-          { label: 'Vignette L2 Only', clip: 'Baseline clip', target_n: 3, physics_levels: [0, 0, 2, 0, 0], grain: 1 },
-          { label: 'Focus L2 Only', clip: 'Baseline clip', target_n: 3, physics_levels: [0, 0, 0, 2, 0], grain: 1 },
-          { label: 'Shutter L2 Only', clip: 'Baseline clip', target_n: 3, physics_levels: [0, 0, 0, 0, 2], grain: 1 },
+          { label: `Flicker ${med} Only`, clip: 'Baseline clip', target_n: 3, physics_levels: [2, 0, 0, 0, 0], grain: defG },
+          { label: `AE/AWB ${med} Only`, clip: 'Baseline clip', target_n: 3, physics_levels: [0, 2, 0, 0, 0], grain: defG },
+          { label: `Vignette ${med} Only`, clip: 'Baseline clip', target_n: 3, physics_levels: [0, 0, 2, 0, 0], grain: defG },
+          { label: `Focus ${med} Only`, clip: 'Baseline clip', target_n: 3, physics_levels: [0, 0, 0, 2, 0], grain: defG },
+          { label: `Shutter ${med} Only`, clip: 'Baseline clip', target_n: 3, physics_levels: [0, 0, 0, 0, 2], grain: defG },
         ].forEach(addBuilderArmRow);
       } else if (kind === 'custom') {
         $('study_new_name').value = 'Content Comparison (Fixed Physics)';
-        $('study_new_desc').value = 'Compare clips under the exact same physics vector and grain.';
+        $('study_new_desc').value = 'Compare clips under the sensor-parity defaults (all Low, grain Medium).';
         [
-          { label: 'Clip A', clip: 'clip_a.mp4', target_n: 3, physics_levels: [1, 2, 1, 1, 1], grain: 1 },
-          { label: 'Clip B', clip: 'clip_b.mp4', target_n: 3, physics_levels: [1, 2, 1, 1, 1], grain: 1 },
+          { label: 'Clip A', clip: 'clip_a.mp4', target_n: 3, physics_levels: [1, 1, 1, 1, 1], grain: defG },
+          { label: 'Clip B', clip: 'clip_b.mp4', target_n: 3, physics_levels: [1, 1, 1, 1, 1], grain: defG },
         ].forEach(addBuilderArmRow);
       } else {
         $('study_new_name').value = '2×2 Study: Clip Band × Physics';
-        $('study_new_desc').value = 'Clip band (below / in-band) × camera physics (off / on), 3 eligible runs per cell.';
+        $('study_new_desc').value = 'Clip band (below / in-band) × camera physics (Off / On), 3 eligible runs per cell.';
         [
-          { label: 'Below-Band × Physics OFF', clip: 'Below-band clip', target_n: 3, physics_levels: [0, 0, 0, 0, 0], grain: 1 },
-          { label: 'Below-Band × Physics ON', clip: 'Below-band clip', target_n: 3, physics_levels: [1, 3, 1, 2, 1], grain: 1 },
-          { label: 'In-Band × Physics OFF', clip: 'In-band clip', target_n: 3, physics_levels: [0, 0, 0, 0, 0], grain: 1 },
-          { label: 'In-Band × Physics ON', clip: 'In-band clip', target_n: 3, physics_levels: [0, 1, 1, 1, 1], grain: 1 },
+          { label: 'Below-Band × Physics Off', clip: 'Below-band clip', target_n: 3, physics_levels: [0, 0, 0, 0, 0], grain: defG },
+          { label: 'Below-Band × Physics On', clip: 'Below-band clip', target_n: 3, physics_levels: [1, 3, 1, 2, 1], grain: defG },
+          { label: 'In-Band × Physics Off', clip: 'In-band clip', target_n: 3, physics_levels: [0, 0, 0, 0, 0], grain: defG },
+          { label: 'In-Band × Physics On', clip: 'In-band clip', target_n: 3, physics_levels: [1, 1, 1, 1, 1], grain: defG },
         ].forEach(addBuilderArmRow);
       }
     }
@@ -4119,7 +4135,7 @@
     if ($('btn_tpl_2x2')) $('btn_tpl_2x2').onclick = () => loadBuilderTemplate('2x2');
     if ($('btn_tpl_ablation')) $('btn_tpl_ablation').onclick = () => loadBuilderTemplate('ablation');
     if ($('btn_tpl_custom')) $('btn_tpl_custom').onclick = () => loadBuilderTemplate('custom');
-    if ($('btn_builder_add_row')) $('btn_builder_add_row').onclick = () => addBuilderArmRow({ label: '', clip: '', target_n: 3, physics_levels: [0, 0, 0, 0, 0], grain: 1 });
+    if ($('btn_builder_add_row')) $('btn_builder_add_row').onclick = () => addBuilderArmRow({ label: '', clip: '', target_n: 3, physics_levels: [1, 1, 1, 1, 1], grain: L.SENSOR_PARITY_DEFAULTS.grain });
     if ($('btn_study_new_toggle')) {
       $('btn_study_new_toggle').onclick = () => {
         const p = $('study_new_panel');

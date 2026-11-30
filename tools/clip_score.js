@@ -5,6 +5,7 @@
 // Usage: node tools/clip_score.js <video> [more videos...]
 const path = require('path');
 const bench = require('../src/bench');
+const levels = require('../src/levels');
 const { FixtureManager } = require('../src/fixtures');
 
 async function main() {
@@ -37,7 +38,8 @@ async function main() {
       console.log(`  ${m.width}x${m.height} @ ${m.fps} fps, ${m.duration_s}s (${m.codec})`);
       console.log(`  frames=${m.frame_count} luma_mean=${m.luma_mean} luma_std=${m.luma_std} frame_diff=${m.frame_diff_mean} neardup=${m.near_dup_text}`);
       console.log(`  -> ${m.band.label}: ${m.band.summary}`);
-      console.log(`  -> Physics: ${m.recommendation.summary} (projected luma_std ~${m.recommendation.projected_luma_std}; ${m.recommendation.target})`);
+      console.log(`  -> Physics: ${levels.formatPhysicsCompact(m.recommendation.levels)} (${m.recommendation.summary}) [projected luma_std ~${m.recommendation.projected_luma_std}; ${m.recommendation.target}]`);
+      console.log(`  -> Grain default: ${levels.formatLevelWithNum(levels.SENSOR_PARITY_DEFAULTS.grain, { grain: true })} — ${levels.GRAIN_HELP_TEXT}`);
       console.log(`     ${m.recommendation.reason}\n`);
     } catch (e) {
       console.error(`${fp}\n  ERROR: ${e.message}\n`);

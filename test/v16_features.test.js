@@ -36,7 +36,7 @@ async function run() {
     assert.deepStrictEqual(ablation.arms[2].physics_vector, [0, 0, 2, 0, 0]);
     assert.deepStrictEqual(ablation.arms[3].physics_vector, [0, 0, 0, 2, 0]);
     assert.deepStrictEqual(ablation.arms[4].physics_vector, [0, 0, 0, 0, 2]);
-    assert.ok(ablation.arms.every((a) => a.clip === 'sample_inband.mp4' && a.grain === 1));
+    assert.ok(ablation.arms.every((a) => a.clip === 'sample_inband.mp4' && a.grain === 2));
 
     // Custom named-arm list (content comparison with same physics + custom grain)
     const contentStudy = stStore.createStudy({
@@ -154,7 +154,7 @@ async function run() {
     assert.ok(md.includes('## Per-arm results'));
     assert.ok(md.includes('## 11-check breakdown by arm'));
     assert.ok(md.includes('95% Wilson CI'));
-    assert.ok(md.includes('Flicker L2 Only'));
+    assert.ok(md.includes('Flicker Medium Only'));
     assert.ok(md.includes('Callback / Access Denied'));
     assert.ok(md.includes('Hint only'));
     const js = JSON.parse(fs.readFileSync(exported.jsonPath, 'utf8'));

@@ -16,6 +16,7 @@ const { RunStore } = require('./store');
 const { FixtureManager } = require('./fixtures');
 const calMod = require('./calibration');
 const studyMod = require('./study');
+const levelsMod = require('./levels');
 
 const LABEL_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const BG = '#151619';
@@ -279,6 +280,7 @@ function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, 
     vp8_profile: (metrics && metrics.vp8_profile) || vp8Profile || 'ingest',
     study: studyMeta || null,
     ineligible_reason: ineligibleReason || '',
+    grain_order: levelsMod.deviceGrainOrder(deviceInfo),
     device: deviceInfo || null,
     bench: metrics || null,
     comparison,
@@ -904,11 +906,11 @@ app.whenReady().then(async () => {
   });
 
   ipcMain.handle('studio:applyPhysicsLevels', async (_, rawOpts) => {
-    const { ip, sshKey, levels, grain } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
+    const { ip, sshKey, levels, grain, flags } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
     const cfg = loadSettings();
     const useIp = ip !== undefined ? ip : cfg.ip;
     const useKey = sshKey !== undefined ? sshKey : cfg.sshKey;
-    return device.applyPhysicsLevelsAsync(useIp, useKey, levels || {}, { grain });
+    return device.applyPhysicsLevelsAsync(useIp, useKey, levels || {}, { grain, flags });
   });
 
   ipcMain.handle('studio:pullSnapshot', async (_, { ip, sshKey } = {}) => {
