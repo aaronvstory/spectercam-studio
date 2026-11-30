@@ -1,13 +1,13 @@
 {
   "name": "spectercam-studio",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Cross-platform Capture Runner and Offline Video Pipeline Oracle for macOS and Windows",
   "author": "SpecterCam",
   "repository": "https://github.com/aaronvstory/spectercam-studio",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node test/bench.test.js && node test/proxy_wss.test.js && node test/pdf_parser.test.js && node test/v13_features.test.js && node test/v14_features.test.js",
+    "test": "node test/bench.test.js && node test/proxy_wss.test.js && node test/pdf_parser.test.js && node test/v13_features.test.js && node test/v14_features.test.js && node test/v15_features.test.js",
     "build:mac": "electron-builder --mac --publish never",
     "build:win": "electron-builder --win --publish never"
   },

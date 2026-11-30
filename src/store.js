@@ -12,7 +12,7 @@ const CSV_FIELDS = [
   'pre_hf_lap', 'pre_hf_hp', 'verdict', 'mask_present', 'notes',
   'vp8_profile', 'liveness_status', 'pdf_checks', 'cadence_6hz_db', 'mod5_ratio',
   'vid_luma_std', 'vid_frame_diff', 'vid_near_dup_pct', 'vid_near_dup_text', 'vid_frames',
-  'doc_expired_only', 'run_folder',
+  'doc_expired_only', 'study_id', 'study_arm', 'clip_at_rest_luma_std', 'projected_luma_std', 'run_folder',
 ];
 
 function csvEscape(v) {
@@ -289,6 +289,10 @@ class RunStore {
         if (patch.vid_near_dup_text !== undefined) rows[i].vid_near_dup_text = String(patch.vid_near_dup_text).slice(0, 32);
         if (patch.vid_frames !== undefined) rows[i].vid_frames = String(patch.vid_frames).slice(0, 16);
         if (patch.doc_expired_only !== undefined) rows[i].doc_expired_only = String(patch.doc_expired_only).slice(0, 8);
+        if (patch.study_id !== undefined) rows[i].study_id = String(patch.study_id).slice(0, 64);
+        if (patch.study_arm !== undefined) rows[i].study_arm = String(patch.study_arm).slice(0, 64);
+        if (patch.clip_at_rest_luma_std !== undefined) rows[i].clip_at_rest_luma_std = String(patch.clip_at_rest_luma_std).slice(0, 24);
+        if (patch.projected_luma_std !== undefined) rows[i].projected_luma_std = String(patch.projected_luma_std).slice(0, 24);
         updated = rows[i];
         break;
       }

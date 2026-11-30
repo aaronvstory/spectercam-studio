@@ -14,7 +14,7 @@
     <div class="brand">
       <span class="brand-mark" data-icon="aperture" data-size="15"></span>
       <span class="brand-name">SpecterCam Studio</span>
-      <span class="brand-ver num" id="top_ver">v1.4.0</span>
+      <span class="brand-ver num" id="top_ver">v1.5.0</span>
     </div>
 
     <!-- Live Proxy Indicator Chip -->
@@ -60,6 +60,11 @@
         <span data-icon="columns" data-size="16"></span>
         <span class="nav-lbl">Pass vs Fail</span>
       </button>
+      <button class="nav-item" data-view="study" type="button">
+        <span data-icon="grid" data-size="16"></span>
+        <span class="nav-lbl">Study</span>
+        <span class="nav-count num" id="nav_study_prog" hidden>0/12</span>
+      </button>
       <button class="nav-item" data-view="tester" type="button">
         <span data-icon="camera" data-size="16"></span>
         <span class="nav-lbl">Camera Tester</span>
@@ -98,7 +103,7 @@
 
       <div class="updater-box" id="updater_box">
         <div class="updater-row">
-          <span class="updater-ver num" id="side_ver">v1.4.0</span>
+          <span class="updater-ver num" id="side_ver">v1.5.0</span>
           <button class="link-btn" id="btn_check_update" type="button">Check for Updates</button>
         </div>
         <div class="updater-msg" id="updater_msg" hidden></div>
@@ -135,6 +140,9 @@
           </button>
         </div>
       </div>
+
+      <!-- ACTIVE STUDY ARM RUN-LOOP BANNER -->
+      <div class="study-active-banner" id="study_active_banner" hidden></div>
 
       <!-- HERO 1-CLICK CAPTURE DECK -->
       <div class="capture-deck" id="capture_deck">
@@ -492,6 +500,100 @@
             <tbody id="pf_attempts_body"></tbody>
           </table>
         </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 1.35: STUDY & CALIBRATION ==================== -->
+    <section class="view" id="view_study">
+      <div class="page-head">
+        <div>
+          <h1>Study &amp; Calibration</h1>
+          <p class="page-sub">Run controlled N-session arms with 95% Wilson pass-rate intervals, 11-check breakdown per arm, and delivered-stream calibration of the physics lookup table.</p>
+        </div>
+        <div class="page-actions">
+          <select class="inp sel sel-sm" id="study_selector" title="Select study"></select>
+          <button class="btn btn-sm" id="btn_study_new_toggle" type="button">
+            <span data-icon="plusCircle" data-size="13"></span>
+            <span>New Study</span>
+          </button>
+          <button class="btn btn-sm" id="btn_study_refresh" type="button">
+            <span data-icon="refresh" data-size="13"></span>
+            <span>Refresh</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Inline New Study Creator -->
+      <div class="panel study-new-panel" id="study_new_panel" hidden>
+        <div class="panel-head">
+          <div>
+            <h2>Create Controlled Study</h2>
+            <p class="panel-sub">Seeds a 2×2 study (clip band below / in-band × physics off / on) with your chosen runs per cell.</p>
+          </div>
+        </div>
+        <div class="study-new-form">
+          <div class="field">
+            <label class="field-lbl" for="study_new_name">Study Name</label>
+            <input class="inp" type="text" id="study_new_name" placeholder="e.g. 2x2 Follow-Up (Calibrated)">
+          </div>
+          <div class="field" style="max-width:140px">
+            <label class="field-lbl" for="study_new_n">Runs per Cell (N)</label>
+            <input class="inp num" type="number" id="study_new_n" min="1" max="50" value="3">
+          </div>
+          <div class="study-new-actions">
+            <button class="btn btn-sm btn-primary" id="btn_study_create_confirm" type="button">Create 2×2 Study</button>
+            <button class="btn btn-sm" id="btn_study_create_cancel" type="button">Cancel</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Study Progress & Wilson CI KPI Bar -->
+      <div class="study-kpi-bar" id="study_kpi_bar"></div>
+
+      <!-- Study Arms Matrix (2x2 or custom grid) -->
+      <div class="panel pf-panel">
+        <div class="panel-head">
+          <div>
+            <h2 id="study_arms_title">2×2 Matrix: Clip Band × Physics</h2>
+            <p class="panel-sub" id="study_arms_sub">Each cell tracks eligible sessions against N, pass rate with 95% Wilson interval, and delivered stream means. Document Expired runs are excluded from capture stats.</p>
+          </div>
+          <div class="study-assign-inline" id="study_assign_wrap"></div>
+        </div>
+        <div id="study_arms_grid"></div>
+      </div>
+
+      <!-- Per-Arm 11-Check Breakdown -->
+      <div class="panel pf-panel">
+        <div class="panel-head">
+          <div>
+            <h2>11-Check Breakdown by Arm</h2>
+            <p class="panel-sub">Eligible vendor PDF check pass rates grouped by study arm. Liveness is Check #1 (primary readout).</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead id="study_eleven_head"></thead>
+            <tbody id="study_eleven_body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Delivered-Stream Calibration Panel -->
+      <div class="panel pf-panel" id="study_cal_panel">
+        <div class="panel-head">
+          <div>
+            <h2>Physics Table Calibration (Projected vs Delivered)</h2>
+            <p class="panel-sub">Compares projected luma_std from the lookup table against actual delivered-stream luma_std per arm. Refit when error is large so future recommendations match delivered output.</p>
+          </div>
+          <div class="page-actions">
+            <button class="btn btn-sm" id="btn_cal_reset" type="button">Reset to Bench Prior</button>
+            <button class="btn btn-sm btn-primary" id="btn_cal_refit" type="button">
+              <span data-icon="sliders" data-size="13"></span>
+              <span>Refit Table on Delivered</span>
+            </button>
+          </div>
+        </div>
+        <div id="study_cal_body"></div>
       </div>
     </section>
 

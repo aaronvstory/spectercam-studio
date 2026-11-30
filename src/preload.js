@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('studio', {
   getMeta: () => ipcRenderer.invoke('studio:meta'),
   saveSettings: (next) => ipcRenderer.invoke('studio:saveSettings', next),
   probeDevice: (opts) => ipcRenderer.invoke('studio:probeDevice', opts),
+  applyPhysicsLevels: (opts) => ipcRenderer.invoke('studio:applyPhysicsLevels', opts),
   pullSnapshot: (opts) => ipcRenderer.invoke('studio:pullSnapshot', opts),
   armDump: (opts) => ipcRenderer.invoke('studio:armDump', opts),
 
@@ -45,6 +46,19 @@ contextBridge.exposeInMainWorld('studio', {
   scoreClip: (filePath) => ipcRenderer.invoke('studio:scoreClip', { filePath }),
   scoreDeviceClip: () => ipcRenderer.invoke('studio:scoreDeviceClip'),
   getPassFailSummary: () => ipcRenderer.invoke('studio:getPassFailSummary'),
+
+  // Studies & Delivered-Stream Calibration
+  listStudies: () => ipcRenderer.invoke('studio:listStudies'),
+  getStudySummary: (opts) => ipcRenderer.invoke('studio:getStudySummary', opts),
+  setActiveStudy: (studyId) => ipcRenderer.invoke('studio:setActiveStudy', { studyId }),
+  createStudy: (spec) => ipcRenderer.invoke('studio:createStudy', spec),
+  updateStudyArm: (opts) => ipcRenderer.invoke('studio:updateStudyArm', opts),
+  addStudyArm: (opts) => ipcRenderer.invoke('studio:addStudyArm', opts),
+  assignRunToArm: (opts) => ipcRenderer.invoke('studio:assignRunToArm', opts),
+  getCalibration: () => ipcRenderer.invoke('studio:getCalibration'),
+  recommendPhysics: (metrics) => ipcRenderer.invoke('studio:recommendPhysics', metrics),
+  refitCalibration: (opts) => ipcRenderer.invoke('studio:refitCalibration', opts),
+  resetCalibration: (opts) => ipcRenderer.invoke('studio:resetCalibration', opts),
   saveRun: (payload) => ipcRenderer.invoke('studio:saveRun', payload),
   updateRun: (label, patch) => ipcRenderer.invoke('studio:updateRun', { label, patch }),
   deleteRun: (label) => ipcRenderer.invoke('studio:deleteRun', label),

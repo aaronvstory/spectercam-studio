@@ -14,6 +14,8 @@ const { CaptureProxy } = require('./proxy');
 const { CameraTesterServer } = require('./tester');
 const { RunStore } = require('./store');
 const { FixtureManager } = require('./fixtures');
+const calMod = require('./calibration');
+const studyMod = require('./study');
 
 const LABEL_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const BG = '#151619';
@@ -34,6 +36,8 @@ if (process.platform === 'darwin') {
 let mainWin = null;
 let store = null;
 let fixtureMgr = null;
+let studyStore = null;
+let calStore = null;
 let settingsPath = null;
 let caDir = null;
 let proxy = null;
@@ -262,15 +266,16 @@ function buildFixtureRefsBlock(fixtureRefs) {
   };
 }
 
-function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, baseline, harData, pdfData, deliveredVideo, bundleFiles, fixtureRefs }) {
+function buildOracleBundle({ label, runFolder, vp8Profile, deviceInfo, metrics, baseline, harData, pdfData, deliveredVideo, bundleFiles, fixtureRefs, studyMeta }) {
   const comparison = buildComparison(metrics, baseline);
   const oracle = bench.evaluateOracleVerdict(metrics, baseline);
   return {
-    schema_version: '1.4.0',
+    schema_version: '1.5.0',
     label,
     run_folder: runFolder || '',
     created_at: new Date().toISOString(),
     vp8_profile: (metrics && metrics.vp8_profile) || vp8Profile || 'ingest',
+    study: studyMeta || null,
     device: deviceInfo || null,
     bench: metrics || null,
     comparison,
@@ -394,6 +399,7 @@ async function saveRunInternal(payload, internalOpts = {}) {
   }
 
   const baseline = store.getBaseline();
+  const activeCal = calStore ? calStore.load() : calMod.DEFAULT_BENCH_CAL;
   const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
   const harData = harLocal ? har.analyzeHarFile(harLocal) : null;
 
@@ -420,7 +426,7 @@ async function saveRunInternal(payload, internalOpts = {}) {
       fs.copyFileSync(payload.livenessVideoPath, livenessVideoLocal);
     }
     try {
-      deliveredVideo = await bench.analyzeDeliveredVideoAsync(livenessVideoLocal, { fixtureRefs });
+      deliveredVideo = await bench.analyzeDeliveredVideoAsync(livenessVideoLocal, { fixtureRefs, calibration: activeCal });
     } catch (_) {
       deliveredVideo = null;
     }
@@ -455,7 +461,7 @@ async function saveRunInternal(payload, internalOpts = {}) {
       });
       // Populate the 3 delivered-stream metrics from the post-VP8 dump when no separate LivenessVideo was attached yet
       if (!deliveredVideo && metrics) {
-        deliveredVideo = bench.summarizeDumpAsDelivered(metrics, { label: 'dump.bin', fixtureRefs });
+        deliveredVideo = bench.summarizeDumpAsDelivered(metrics, { label: 'dump.bin', fixtureRefs, calibration: activeCal });
       }
     } catch (e) {
       metrics = null;
@@ -474,6 +480,35 @@ async function saveRunInternal(payload, internalOpts = {}) {
     vendor_pdf: pdfLocal ? path.basename(pdfLocal) : null,
   };
 
+  const studyId = String(payload.studyId || '').trim().slice(0, 64);
+  const studyArm = String(payload.studyArm || '').trim().slice(0, 64);
+  const atRestNum = Number(payload.clipAtRestLumaStd);
+  const clipAtRestLumaStd = Number.isFinite(atRestNum) && atRestNum >= 0 && payload.clipAtRestLumaStd !== '' && payload.clipAtRestLumaStd !== null && payload.clipAtRestLumaStd !== undefined
+    ? Number(atRestNum.toFixed(3))
+    : null;
+  // Compute projected_luma_std strictly from actual device physics levels (falling back to study arm levels when offline)
+  let projectedLumaStd = null;
+  if (clipAtRestLumaStd !== null) {
+    let projLevels = null;
+    if (info && info.engine_mode !== 'offline' && info.phys_aeawb !== '-' && info.phys_flicker !== '-') {
+      projLevels = {
+        phys_aeawb: info.phys_aeawb === 'def' ? 0 : Number(info.phys_aeawb) || 0,
+        phys_flicker: info.phys_flicker === 'def' ? 0 : Number(info.phys_flicker) || 0,
+      };
+    } else if (studyId && studyArm && studyStore) {
+      const st = studyStore.getStudy(studyId);
+      const arm = st && st.arms.find((a) => a.id === studyArm);
+      if (arm && arm.physics_levels) projLevels = arm.physics_levels;
+    }
+    projectedLumaStd = calMod.projectDeliveredLumaStd(clipAtRestLumaStd, projLevels || {}, activeCal);
+  }
+  const studyMeta = (studyId || studyArm || clipAtRestLumaStd !== null) ? {
+    study_id: studyId || null,
+    study_arm: studyArm || null,
+    clip_at_rest_luma_std: clipAtRestLumaStd,
+    projected_luma_std: projectedLumaStd,
+  } : null;
+
   const oracleBundle = buildOracleBundle({
     label,
     runFolder: folderName,
@@ -486,6 +521,7 @@ async function saveRunInternal(payload, internalOpts = {}) {
     deliveredVideo,
     bundleFiles,
     fixtureRefs,
+    studyMeta,
   });
   fs.writeFileSync(path.join(folderPath, 'oracle.json'), JSON.stringify(oracleBundle, null, 2), 'utf8');
 
@@ -566,6 +602,10 @@ async function saveRunInternal(payload, internalOpts = {}) {
     vid_near_dup_text: vidNearDupText,
     vid_frames: vidFrames,
     doc_expired_only: pdfData && pdfData.is_document_expired ? 'yes' : 'no',
+    study_id: studyId,
+    study_arm: studyArm,
+    clip_at_rest_luma_std: clipAtRestLumaStd !== null ? clipAtRestLumaStd.toFixed(3) : '',
+    projected_luma_std: projectedLumaStd !== null ? projectedLumaStd.toFixed(3) : '',
     run_folder: folderName,
   };
   store.appendRow(row);
@@ -695,6 +735,8 @@ app.whenReady().then(async () => {
   const bundledBase = path.join(__dirname, '..', 'assets', 'sensor_arm0.json');
   store = new RunStore(runsDir, bundledBase);
   fixtureMgr = new FixtureManager({ userDataDir: userData });
+  studyStore = new studyMod.StudyStore(userData);
+  calStore = new calMod.CalibrationStore(userData);
   // Pre-warm fixture metrics in the background so Pass vs Fail + Clip Gate are instant
   fixtureMgr.getReferences(loadSettings()).catch(() => {});
 
@@ -732,6 +774,7 @@ app.whenReady().then(async () => {
       vp8Profiles: bench.VP8_PROFILES,
       metricDef: bench.DELIVERED_METRIC_DEF,
       fixtureRefs,
+      calibration: calStore ? calStore.load() : calMod.DEFAULT_BENCH_CAL,
       settings: cfg,
       proxy: proxy.getStatus(),
       tester: tester.getStatus(),
@@ -759,8 +802,9 @@ app.whenReady().then(async () => {
     try {
       const cfg = loadSettings();
       const fixtureRefs = await fixtureMgr.getReferences(cfg).catch(() => null);
-      const score = await bench.analyzeDeliveredVideoAsync(filePath, { fixtureRefs, sourceKind: 'candidate_clip' });
-      return { ok: true, score, fixtureRefs };
+      const calibration = calStore ? calStore.load() : calMod.DEFAULT_BENCH_CAL;
+      const score = await bench.analyzeDeliveredVideoAsync(filePath, { fixtureRefs, calibration, sourceKind: 'candidate_clip' });
+      return { ok: true, score, fixtureRefs, calibration };
     } catch (e) {
       return { ok: false, error: e.message || 'Could not score media file.' };
     }
@@ -785,12 +829,15 @@ app.whenReady().then(async () => {
       const pulled = await device.pullActiveVideoClipAsync(cfg.ip, cfg.sshKey, info.source_path, tmpClip);
       if (!pulled.ok) return { ok: false, error: pulled.error || 'Could not pull active clip from iPhone.' };
       const fixtureRefs = await fixtureMgr.getReferences(cfg).catch(() => null);
-      const score = await bench.analyzeDeliveredVideoAsync(tmpClip, { fixtureRefs, sourceKind: 'device_active_clip' });
+      const calibration = calStore ? calStore.load() : calMod.DEFAULT_BENCH_CAL;
+      const score = await bench.analyzeDeliveredVideoAsync(tmpClip, { fixtureRefs, calibration, sourceKind: 'device_active_clip' });
       score.file = `${path.basename(info.source_path)} (iPhone · ${(info.source_sha1 || '').slice(0, 8)})`;
       return {
         ok: true,
         score,
         fixtureRefs,
+        calibration,
+        device: info,
         deviceSource: {
           mode: info.source_mode,
           file: path.basename(info.source_path),
@@ -841,6 +888,13 @@ app.whenReady().then(async () => {
   ipcMain.handle('studio:probeDevice', async (_, { ip, sshKey } = {}) => {
     const cfg = loadSettings();
     return device.probeDeviceAsync(ip !== undefined ? ip : cfg.ip, sshKey !== undefined ? sshKey : cfg.sshKey);
+  });
+
+  ipcMain.handle('studio:applyPhysicsLevels', async (_, { ip, sshKey, levels } = {}) => {
+    const cfg = loadSettings();
+    const useIp = ip !== undefined ? ip : cfg.ip;
+    const useKey = sshKey !== undefined ? sshKey : cfg.sshKey;
+    return device.applyPhysicsLevelsAsync(useIp, useKey, levels || {});
   });
 
   ipcMain.handle('studio:pullSnapshot', async (_, { ip, sshKey } = {}) => {
@@ -1069,6 +1123,7 @@ app.whenReady().then(async () => {
       }
     }
     const cfg = loadSettings();
+    const activeCal = calStore ? calStore.load() : calMod.DEFAULT_BENCH_CAL;
     const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
     if (!benchData && paths.binPath && fs.existsSync(paths.binPath)) {
       benchData = await bench.benchDumpFileAsync(paths.binPath, {
@@ -1078,10 +1133,13 @@ app.whenReady().then(async () => {
     }
     if (!deliveredVideo && paths.livenessVideoPath && fs.existsSync(paths.livenessVideoPath)) {
       try {
-        deliveredVideo = await bench.analyzeDeliveredVideoAsync(paths.livenessVideoPath, { fixtureRefs });
+        deliveredVideo = await bench.analyzeDeliveredVideoAsync(paths.livenessVideoPath, { fixtureRefs, calibration: activeCal });
       } catch (_) {}
     } else if (!deliveredVideo && benchData) {
-      deliveredVideo = bench.summarizeDumpAsDelivered(benchData, { label: 'dump.bin', fixtureRefs });
+      deliveredVideo = bench.summarizeDumpAsDelivered(benchData, { label: 'dump.bin', fixtureRefs, calibration: activeCal });
+    } else if (deliveredVideo && typeof deliveredVideo.luma_std === 'number') {
+      // Refresh recommendation using the currently active calibration curve
+      deliveredVideo = { ...deliveredVideo, recommendation: bench.recommendPhysicsLevels(deliveredVideo, activeCal) };
     }
     const harData = paths.harPath && fs.existsSync(paths.harPath) ? har.analyzeHarFile(paths.harPath) : null;
     if (!pdfData && paths.pdfPath && fs.existsSync(paths.pdfPath)) {
@@ -1171,7 +1229,8 @@ app.whenReady().then(async () => {
     if (classified.livenessVideo) {
       const ext = path.extname(classified.livenessVideo).toLowerCase() || '.webm';
       const destVid = path.join(folderPath, `liveness_video${ext}`);
-      const analyzed = await bench.analyzeDeliveredVideoAsync(classified.livenessVideo, { fixtureRefs });
+      const activeCal = calStore ? calStore.load() : calMod.DEFAULT_BENCH_CAL;
+      const analyzed = await bench.analyzeDeliveredVideoAsync(classified.livenessVideo, { fixtureRefs, calibration: activeCal });
       stageReplace(classified.livenessVideo, destVid, 'liveness_video', VIDEO_EXTS, ext);
       deliveredVideo = { ...analyzed, file: path.basename(destVid) };
       attachedNames.push(path.basename(destVid));
@@ -1199,6 +1258,12 @@ app.whenReady().then(async () => {
 
     if (!bundle || !bundle.schema_version) {
       const existing = await loadRunAnalysis(label);
+      const existingStudy = (manifest && (manifest.study_id || manifest.study_arm || manifest.clip_at_rest_luma_std)) ? {
+        study_id: manifest.study_id || null,
+        study_arm: manifest.study_arm || null,
+        clip_at_rest_luma_std: manifest.clip_at_rest_luma_std ? Number(manifest.clip_at_rest_luma_std) : null,
+        projected_luma_std: manifest.projected_luma_std ? Number(manifest.projected_luma_std) : null,
+      } : null;
       bundle = buildOracleBundle({
         label,
         runFolder: folderName,
@@ -1211,9 +1276,10 @@ app.whenReady().then(async () => {
         deliveredVideo,
         bundleFiles,
         fixtureRefs,
+        studyMeta: existingStudy,
       });
     } else {
-      bundle.schema_version = '1.4.0';
+      bundle.schema_version = '1.5.0';
       if (pdfData) bundle.vendor_pdf = pdfData;
       if (deliveredVideo) bundle.delivered_video = deliveredVideo;
       if (fixtureRefs) bundle.fixture_refs = buildFixtureRefsBlock(fixtureRefs);
@@ -1258,9 +1324,7 @@ app.whenReady().then(async () => {
     }
   });
 
-  ipcMain.handle('studio:getPassFailSummary', async () => {
-    const cfg = loadSettings();
-    const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
+  function collectRunItems() {
     const rows = store.listRows();
     const runItems = [];
     const seenPdfTx = new Set();
@@ -1278,6 +1342,7 @@ app.whenReady().then(async () => {
         ? ((oracleDoc.bench.post_vp8 && oracleDoc.bench.post_vp8.metrics && oracleDoc.bench.post_vp8.metrics.bench2) || oracleDoc.bench.bench2)
         : null;
       const pdf = oracleDoc && oracleDoc.vendor_pdf ? oracleDoc.vendor_pdf : null;
+      const studyMeta = oracleDoc && oracleDoc.study ? oracleDoc.study : null;
 
       const numOrNull = (v) => {
         if (typeof v === 'number' && Number.isFinite(v)) return v;
@@ -1331,6 +1396,10 @@ app.whenReady().then(async () => {
         source_path: r.source_path || (oracleDoc && oracleDoc.device && oracleDoc.device.source_path) || r.clip_name || '-',
         source_sha1: r.source_sha1 || (oracleDoc && oracleDoc.device && oracleDoc.device.source_sha1) || r.clip_sha8 || '-',
         physics: `${r.phys_flicker || '-'}/${r.phys_aeawb || '-'}/${r.phys_vignette || '-'}/${r.phys_focus || '-'}/${r.phys_shutter || '-'}`,
+        study_id: r.study_id || (studyMeta && studyMeta.study_id) || '',
+        study_arm: r.study_arm || (studyMeta && studyMeta.study_arm) || '',
+        clip_at_rest_luma_std: numOrNull(r.clip_at_rest_luma_std) ?? numOrNull(studyMeta && studyMeta.clip_at_rest_luma_std),
+        projected_luma_std: numOrNull(r.projected_luma_std) ?? numOrNull(studyMeta && studyMeta.projected_luma_std),
         notes: r.notes || '',
         has_pdf: Boolean(pdf),
         has_video: Boolean(dv),
@@ -1362,6 +1431,13 @@ app.whenReady().then(async () => {
         }
       }
     }
+    return { runItems, pdfAttemptRows };
+  }
+
+  ipcMain.handle('studio:getPassFailSummary', async () => {
+    const cfg = loadSettings();
+    const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
+    const { runItems, pdfAttemptRows } = collectRunItems();
 
     const eligibleRuns = runItems.filter((x) => !x.excluded_from_capture_stats && (x.outcome === 'PASS' || x.outcome === 'FAIL'));
     const passRuns = eligibleRuns.filter((x) => x.outcome === 'PASS');
@@ -1445,6 +1521,226 @@ app.whenReady().then(async () => {
     };
   });
 
+  // Studies & Delivered-Stream Calibration IPC
+  ipcMain.handle('studio:listStudies', () => {
+    try { return studyStore.listStudies(); } catch (e) { return { active_study_id: null, studies: [], error: e.message }; }
+  });
+
+  ipcMain.handle('studio:getStudySummary', (_, rawOpts) => {
+    try {
+      const { studyId } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
+      const study = studyStore.getStudy(studyId);
+      if (!study) return { ok: false, error: 'Study not found.' };
+      const { runItems } = collectRunItems();
+      const calibration = calStore.load();
+      return {
+        ok: true,
+        list: studyStore.listStudies(),
+        summary: studyMod.summarizeStudy(study, runItems, calibration),
+        calibration,
+      };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not load study summary.' };
+    }
+  });
+
+  ipcMain.handle('studio:setActiveStudy', (_, rawOpts) => {
+    try {
+      const { studyId } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
+      const hit = studyStore.setActiveStudy(studyId);
+      if (!hit) return { ok: false, error: 'Study not found.' };
+      const { runItems } = collectRunItems();
+      const calibration = calStore.load();
+      return {
+        ok: true,
+        list: studyStore.listStudies(),
+        summary: studyMod.summarizeStudy(hit, runItems, calibration),
+        calibration,
+      };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not switch study.' };
+    }
+  });
+
+  ipcMain.handle('studio:createStudy', (_, rawSpec) => {
+    try {
+      const spec = (rawSpec && typeof rawSpec === 'object') ? rawSpec : {};
+      const created = studyStore.createStudy(spec);
+      const { runItems } = collectRunItems();
+      const calibration = calStore.load();
+      return {
+        ok: true,
+        study: created,
+        list: studyStore.listStudies(),
+        summary: studyMod.summarizeStudy(created, runItems, calibration),
+        calibration,
+      };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not create study.' };
+    }
+  });
+
+  ipcMain.handle('studio:updateStudyArm', (_, rawOpts) => {
+    try {
+      const { studyId, armId, patch } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
+      const arm = studyStore.updateArm(studyId, armId, patch || {});
+      if (!arm) return { ok: false, error: 'Study arm not found.' };
+      const study = studyStore.getStudy(studyId);
+      const { runItems } = collectRunItems();
+      const calibration = calStore.load();
+      return { ok: true, arm, summary: studyMod.summarizeStudy(study, runItems, calibration) };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not update study arm.' };
+    }
+  });
+
+  ipcMain.handle('studio:addStudyArm', (_, rawOpts) => {
+    try {
+      const { studyId, arm } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
+      const added = studyStore.addArm(studyId, arm || {});
+      if (!added) return { ok: false, error: 'Study not found.' };
+      const study = studyStore.getStudy(studyId);
+      const { runItems } = collectRunItems();
+      const calibration = calStore.load();
+      return { ok: true, arm: added, summary: studyMod.summarizeStudy(study, runItems, calibration) };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not add study arm.' };
+    }
+  });
+
+  ipcMain.handle('studio:assignRunToArm', (_, rawOpts) => {
+    try {
+      const { label, studyId, armId, clipAtRestLumaStd } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
+      if (!LABEL_RE.test(String(label || ''))) return { ok: false, error: 'Invalid run label.' };
+      const study = studyStore.getStudy(studyId);
+      if (!study) return { ok: false, error: 'Study not found.' };
+      const targetArm = armId ? study.arms.find((a) => a.id === armId) : null;
+      if (armId && !targetArm) {
+        return { ok: false, error: 'Target arm not found in study.' };
+      }
+      const existingRow = store.findRow(label);
+      if (!existingRow) return { ok: false, error: `Run "${label}" not found.` };
+
+      const patch = {
+        study_id: armId ? study.id : '',
+        study_arm: armId || '',
+      };
+      const atRestNum = Number(clipAtRestLumaStd);
+      const hasAtRestInput = clipAtRestLumaStd !== undefined && clipAtRestLumaStd !== null && clipAtRestLumaStd !== '' && Number.isFinite(atRestNum) && atRestNum >= 0;
+      if (hasAtRestInput) {
+        patch.clip_at_rest_luma_std = atRestNum.toFixed(3);
+      }
+      const effectiveAtRest = hasAtRestInput
+        ? atRestNum
+        : (existingRow.clip_at_rest_luma_std ? Number(existingRow.clip_at_rest_luma_std) : null);
+      if (Number.isFinite(effectiveAtRest) && effectiveAtRest >= 0) {
+        const activeCal = calStore.load();
+        const physLv = {
+          phys_aeawb: existingRow.phys_aeawb && existingRow.phys_aeawb !== '-' && existingRow.phys_aeawb !== 'def'
+            ? Number(existingRow.phys_aeawb) || 0
+            : (targetArm ? targetArm.physics_levels.phys_aeawb : 0),
+          phys_flicker: existingRow.phys_flicker && existingRow.phys_flicker !== '-' && existingRow.phys_flicker !== 'def'
+            ? Number(existingRow.phys_flicker) || 0
+            : (targetArm ? targetArm.physics_levels.phys_flicker : 0),
+        };
+        patch.projected_luma_std = calMod.projectDeliveredLumaStd(effectiveAtRest, physLv, activeCal).toFixed(3);
+      }
+
+      const updated = store.updateRow(label, patch);
+      if (!updated) return { ok: false, error: `Run "${label}" not found.` };
+
+      const paths = store.getRunFilePaths(label);
+      const targetJsonPath = paths.oraclePath || paths.jsonPath;
+      if (targetJsonPath && fs.existsSync(targetJsonPath)) {
+        try {
+          const doc = JSON.parse(fs.readFileSync(targetJsonPath, 'utf8'));
+          const prevStudy = doc.study && typeof doc.study === 'object' ? doc.study : {};
+          doc.study = {
+            ...prevStudy,
+            study_id: armId ? study.id : null,
+            study_arm: armId || null,
+            ...(hasAtRestInput ? { clip_at_rest_luma_std: Number(atRestNum.toFixed(3)) } : {}),
+            ...(patch.projected_luma_std ? { projected_luma_std: Number(patch.projected_luma_std) } : {}),
+          };
+          const tmpP = `${targetJsonPath}.tmp_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
+          fs.writeFileSync(tmpP, JSON.stringify(doc, null, 2), 'utf8');
+          fs.renameSync(tmpP, targetJsonPath);
+        } catch (_) {}
+      }
+      const cfg = loadSettings();
+      if (cfg.exportDir && updated.run_folder) store.mirrorToExportDir(cfg.exportDir, updated.run_folder);
+
+      const { runItems } = collectRunItems();
+      const calibration = calStore.load();
+      return { ok: true, row: updated, summary: studyMod.summarizeStudy(study, runItems, calibration) };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not assign run to arm.' };
+    }
+  });
+
+  ipcMain.handle('studio:getCalibration', () => {
+    try {
+      return {
+        ok: true,
+        calibration: calStore.load(),
+        benchPrior: calMod.DEFAULT_BENCH_CAL,
+      };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not load calibration.' };
+    }
+  });
+
+  ipcMain.handle('studio:recommendPhysics', (_, rawMetrics) => {
+    try {
+      const m = (rawMetrics && typeof rawMetrics === 'object') ? rawMetrics : {};
+      const cal = calStore.load();
+      return { ok: true, recommendation: bench.recommendPhysicsLevels(m, cal), calibration: cal };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not compute recommendation.' };
+    }
+  });
+
+  ipcMain.handle('studio:refitCalibration', (_, rawOpts) => {
+    try {
+      const { studyId } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
+      const study = studyStore.getStudy(studyId);
+      if (!study) return { ok: false, error: 'Study not found.' };
+      const { runItems } = collectRunItems();
+      const curCal = calStore.load();
+      const preSum = studyMod.summarizeStudy(study, runItems, curCal);
+      const samples = (preSum && preSum.calibration && Array.isArray(preSum.calibration.samples))
+        ? preSum.calibration.samples
+        : [];
+      const fit = calMod.refitCalibrationFromSamples(samples, curCal);
+      if (!fit.ok) return fit;
+      const saved = calStore.save(fit.calibration);
+      return {
+        ok: true,
+        fit: { ...fit, calibration: saved },
+        calibration: saved,
+        summary: studyMod.summarizeStudy(study, runItems, saved),
+      };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not refit calibration.' };
+    }
+  });
+
+  ipcMain.handle('studio:resetCalibration', (_, rawOpts) => {
+    try {
+      const { studyId } = (rawOpts && typeof rawOpts === 'object') ? rawOpts : {};
+      const resetCal = calStore.reset();
+      const study = studyStore.getStudy(studyId);
+      const { runItems } = collectRunItems();
+      return {
+        ok: true,
+        calibration: resetCal,
+        summary: study ? studyMod.summarizeStudy(study, runItems, resetCal) : null,
+      };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Could not reset calibration.' };
+    }
+  });
+
   ipcMain.handle('studio:reanalyzeProfile', async (_, { label, profile } = {}) => {
     if (!LABEL_RE.test(String(label || ''))) return { ok: false, error: 'Invalid run label.' };
     const profId = profile === 'legacy' ? 'legacy' : 'ingest';
@@ -1472,9 +1768,10 @@ app.whenReady().then(async () => {
         ? existingBundle.vendor_pdf
         : (paths.pdfPath && fs.existsSync(paths.pdfPath) ? pdfParser.parseVendorPdf(paths.pdfPath, { harData }) : null);
       const existingDv = existingBundle ? existingBundle.delivered_video : null;
+      const activeCal = calStore ? calStore.load() : calMod.DEFAULT_BENCH_CAL;
       const nextDv = (existingDv && (!existingDv.source_kind || existingDv.source_kind === 'delivered_video'))
         ? existingDv
-        : (bench.summarizeDumpAsDelivered(metrics, { label: 'dump.bin', fixtureRefs }) || existingDv);
+        : (bench.summarizeDumpAsDelivered(metrics, { label: 'dump.bin', fixtureRefs, calibration: activeCal }) || existingDv);
 
       const bundle = buildOracleBundle({
         label,
@@ -1488,6 +1785,7 @@ app.whenReady().then(async () => {
         deliveredVideo: nextDv,
         bundleFiles: existingBundle ? existingBundle.bundle_files : null,
         fixtureRefs,
+        studyMeta: existingBundle ? existingBundle.study : null,
       });
       fs.writeFileSync(oraclePath, JSON.stringify(bundle, null, 2), 'utf8');
 
@@ -1560,7 +1858,8 @@ app.whenReady().then(async () => {
       if (VIDEO_EXTS.has(ext)) {
         const cfg = loadSettings();
         const fixtureRefs = fixtureMgr ? await fixtureMgr.getReferences(cfg).catch(() => null) : null;
-        const dv = await bench.analyzeDeliveredVideoAsync(filePath, { fixtureRefs });
+        const activeCal = calStore ? calStore.load() : calMod.DEFAULT_BENCH_CAL;
+        const dv = await bench.analyzeDeliveredVideoAsync(filePath, { fixtureRefs, calibration: activeCal });
         return {
           ok: true,
           kind: 'video',

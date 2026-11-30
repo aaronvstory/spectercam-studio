@@ -3,6 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync, spawn, execFile } = require('child_process');
+const { DEFAULT_BENCH_CAL, normalizeCalibration, projectDeliveredLumaStd } = require('./calibration');
 
 const NEAR_DUP_MAD_THRESH = 0.15;
 const DELIVERED_METRIC_DEF = Object.freeze({
@@ -1318,14 +1319,16 @@ function evaluateClipBand(metrics) {
 }
 
 // Level suggestion lookup table from a clip's at-rest score.
-// Calibrated to nv12_physics.h measured Y-std (AE/AWB L1=0.615, L2=1.600, L3=2.579; Flicker L1=1.12).
+// Driven by the active calibration curve (initially bench nv12_physics.h prior,
+// then refit against delivered-stream luma_std after study runs complete).
 // Target delivered window: luma_std 2.0..4.0, near_dup <= 1.0%.
-const AEAWB_STD_BY_LEVEL = [0, 0.615, 1.600, 2.579];
-const FLICKER_STD_BY_LEVEL = [0, 1.120, 2.630, 4.050];
-
-function recommendPhysicsLevels(metrics) {
-  const std = metrics && Number.isFinite(metrics.luma_std) ? metrics.luma_std : 0;
-  const dup = metrics && Number.isFinite(metrics.near_dup_pct) ? metrics.near_dup_pct : 0;
+function recommendPhysicsLevels(metrics, calibration = null) {
+  const cal = normalizeCalibration(calibration || DEFAULT_BENCH_CAL);
+  const std = metrics && Number.isFinite(metrics.luma_std) ? Math.max(0, metrics.luma_std) : 0;
+  const dup = metrics && Number.isFinite(metrics.near_dup_pct) ? Math.max(0, metrics.near_dup_pct) : 0;
+  const calTag = cal.source === 'delivered_fit'
+    ? `delivered-calibrated (${cal.sample_count} runs, scale ${cal.scale_factor}x)`
+    : 'bench prior';
 
   let levels;
   let reason;
@@ -1336,48 +1339,69 @@ function recommendPhysicsLevels(metrics) {
   } else if (std >= 2.0 && std < 4.0 && dup <= 1.0) {
     levels = { phys_flicker: 0, phys_aeawb: 0, phys_vignette: 1, phys_focus: 0, phys_shutter: 1 };
     reason = 'Clip sits inside target luma_std (2–4) and <= 1% near-dups. Add light optical polish (Vignette L1, Shutter L1) without extra luma drift.';
-  } else if (std >= 2.0 && dup > 1.0) {
-    if (dup <= 3.0) {
-      levels = { phys_flicker: 1, phys_aeawb: 0, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
-      reason = 'luma_std is in target range but near-dups exceed 1%. Flicker L1 + Focus L1 break duplicate frames without extra AE drift.';
-    } else {
-      levels = { phys_flicker: 1, phys_aeawb: 1, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
-      reason = 'luma_std is adequate but near-dups exceed 3%. Flicker L1 + AE/AWB L1 break holds; check 30 CFR normalizer if source is 24 fps.';
-    }
-  } else if (std >= 1.2 && std < 2.0) {
-    if (dup <= 1.0) {
-      if (std < 1.9) {
-        levels = { phys_flicker: 0, phys_aeawb: 2, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
-        reason = 'Borderline luma_std (1.2–1.9) with low near-dups. AE/AWB L2 (+1.60 Y-std) lifts luma_std squarely into 2–4.';
-      } else {
-        levels = { phys_flicker: 0, phys_aeawb: 1, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
-        reason = 'Near-target luma_std (1.9–2.0) with low near-dups. AE/AWB L1 lifts luma_std cleanly into 2–4.';
-      }
-    } else if (std < 1.55) {
-      levels = { phys_flicker: 1, phys_aeawb: 2, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
-      reason = 'Borderline luma_std (1.2–1.55) and near-dups > 1%. AE/AWB L2 + Flicker L1 lift luma_std into 2–4 and drop near-dups <= 1%.';
-    } else {
-      levels = { phys_flicker: 1, phys_aeawb: 1, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
-      reason = 'Slightly low luma_std (1.55–2.0) and near-dups > 1%. AE/AWB L1 + Flicker L1 push luma_std into 2–4 and drop near-dups <= 1%.';
-    }
-  } else if (std >= 0.5 && std < 1.2) {
-    if (dup <= 2.0) {
-      levels = { phys_flicker: 1, phys_aeawb: 2, phys_vignette: 1, phys_focus: 1, phys_shutter: 1 };
-      reason = 'Low luma_std (0.5–1.2). AE/AWB L2 (+1.60 Y-std) + Flicker L1 lift exposure breathing into 2–4 and keep near-dups <= 1%.';
-    } else {
-      levels = { phys_flicker: 1, phys_aeawb: 2, phys_vignette: 1, phys_focus: 2, phys_shutter: 1 };
-      reason = 'Low luma_std (0.5–1.2) with elevated near-dups (> 2%). AE/AWB L2 + Flicker L1 + Focus L2 restore variance and break holds.';
-    }
   } else {
-    levels = { phys_flicker: 1, phys_aeawb: 3, phys_vignette: 1, phys_focus: 2, phys_shutter: 1 };
-    reason = dup > 5.0
-      ? 'Flat clip (luma_std < 0.5) with heavy near-dups (> 5%). AE/AWB L3 (+2.58 Y-std) + Flicker L1 + Focus L2 lift into 2–4; check 30 CFR normalizer.'
-      : 'Flat clip (luma_std < 0.5). AE/AWB L3 (+2.58 Y-std) + Flicker L1 + Focus L2 lift luma_std into 2–4 and keep near-dups <= 1%.';
+    const minFl = (dup > 1.0 || std < 1.2) ? 1 : 0;
+    const minAe = (std < 1.2 || (std >= 2.0 && dup > 3.0)) ? 1 : 0;
+    const focusLv = (std < 0.5 || (std < 1.2 && dup > 2.0)) ? 2 : 1;
+
+    let bestInBand = null;
+    let bestFallback = null;
+    for (let fl = minFl; fl <= 3; fl++) {
+      for (let ae = minAe; ae <= 3; ae++) {
+        if (fl === 0 && ae === 0) continue;
+        const proj = projectDeliveredLumaStd(std, { phys_aeawb: ae, phys_flicker: fl }, cal);
+        // Prefer AE/AWB breathing over stronger Flicker (visually subtler)
+        const effort = fl * 2.5 + ae * 1.0;
+        if (proj >= 2.0 && proj <= 4.0) {
+          const distCenter = Math.abs(proj - 2.6);
+          const score = effort * 10 + distCenter;
+          if (!bestInBand || score < bestInBand.score) {
+            bestInBand = { ae, fl, proj, score };
+          }
+        } else {
+          const bandDist = proj < 2.0 ? (2.0 - proj) : (proj - 4.0);
+          const score = bandDist * 100 + effort;
+          if (!bestFallback || score < bestFallback.score) {
+            bestFallback = { ae, fl, proj, score };
+          }
+        }
+      }
+    }
+    const chosen = bestInBand || bestFallback || { ae: 1, fl: Math.max(1, minFl), proj: projectDeliveredLumaStd(std, { phys_aeawb: 1, phys_flicker: Math.max(1, minFl) }, cal) };
+    levels = {
+      phys_flicker: chosen.fl,
+      phys_aeawb: chosen.ae,
+      phys_vignette: 1,
+      phys_focus: focusLv,
+      phys_shutter: 1,
+    };
+
+    const parts = [];
+    if (chosen.ae > 0) parts.push(`AE/AWB L${chosen.ae} (+${cal.aeawb_std[chosen.ae].toFixed(2)} Y-std)`);
+    if (chosen.fl > 0) parts.push(`Flicker L${chosen.fl} (+${cal.flicker_std[chosen.fl].toFixed(2)} Y-std)`);
+    if (focusLv >= 2) parts.push(`Focus L${focusLv}`);
+    else if (dup > 1.0) parts.push('Focus L1');
+    const liftText = parts.join(' + ');
+
+    if (std >= 2.0 && dup > 1.0) {
+      const rangePhrase = std >= 4.0 ? 'luma_std is above target' : 'luma_std is in target range';
+      const driftPhrase = chosen.ae === 0 ? 'without extra AE drift' : 'with minimal exposure lift';
+      reason = dup > 3.0
+        ? `${rangePhrase} but near-dups exceed 3%. ${liftText} break holds; check 30 CFR normalizer if source is 24 fps (${calTag}).`
+        : `${rangePhrase} but near-dups exceed 1%. ${liftText} break duplicate frames ${driftPhrase} (${calTag}).`;
+    } else if (std >= 1.2) {
+      const targetNote = (chosen.proj >= 2.0 && chosen.proj <= 4.0) ? 'into 2–4' : '(closest to 2–4)';
+      reason = `Borderline luma_std (${std.toFixed(2)}) ${dup > 1.0 ? 'with near-dups > 1%' : 'with low near-dups'}. ${liftText} project delivered luma_std ${chosen.proj.toFixed(2)} ${targetNote} (${calTag}).`;
+    } else if (std >= 0.5) {
+      reason = `Low luma_std (${std.toFixed(2)}). ${liftText} lift exposure breathing to projected ${chosen.proj.toFixed(2)} and keep near-dups <= 1% (${calTag}).`;
+    } else {
+      reason = dup > 5.0
+        ? `Flat clip (luma_std ${std.toFixed(2)}) with heavy near-dups (> 5%). ${liftText} project delivered ${chosen.proj.toFixed(2)}; check 30 CFR normalizer (${calTag}).`
+        : `Flat clip (luma_std ${std.toFixed(2)}). ${liftText} lift projected delivered luma_std to ${chosen.proj.toFixed(2)} (${calTag}).`;
+    }
   }
 
-  const aeStd = AEAWB_STD_BY_LEVEL[levels.phys_aeawb] || 0;
-  const flStd = FLICKER_STD_BY_LEVEL[levels.phys_flicker] || 0;
-  const projectedLumaStd = Number(Math.sqrt(std * std + aeStd * aeStd + flStd * flStd).toFixed(2));
+  const projectedLumaStd = Number(projectDeliveredLumaStd(std, levels, cal).toFixed(2));
   const summary = `Flicker L${levels.phys_flicker} · AE/AWB L${levels.phys_aeawb} · Vignette L${levels.phys_vignette} · Focus L${levels.phys_focus} · Shutter L${levels.phys_shutter}`;
   const compact = `${levels.phys_flicker}/${levels.phys_aeawb}/${levels.phys_vignette}/${levels.phys_focus}/${levels.phys_shutter}`;
 
@@ -1387,6 +1411,8 @@ function recommendPhysicsLevels(metrics) {
     summary,
     target: 'luma_std 2.0–4.0, near_dup <= 1.0%',
     projected_luma_std: projectedLumaStd,
+    calibration_source: cal.source,
+    calibration_samples: cal.sample_count,
     reason,
   };
 }
@@ -1413,11 +1439,11 @@ function parseFfmpegProbeText(stderrText) {
   return { width, height, fps, codec, durationS, bitrateKbps };
 }
 
-function summarizeDeliveredStream(frameMeans, adjDiffs, meta = {}, fixtureRefs = null) {
+function summarizeDeliveredStream(frameMeans, adjDiffs, meta = {}, fixtureRefs = null, calibration = null) {
   const dm = computeDeliveredMetrics(frameMeans, adjDiffs);
   const n = dm.frame_count;
   const band = evaluateClipBand(dm);
-  const recommendation = recommendPhysicsLevels(dm);
+  const recommendation = recommendPhysicsLevels(dm, calibration);
 
   const acc = fixtureRefs && fixtureRefs.accepted ? fixtureRefs.accepted : null;
   const flg = fixtureRefs && fixtureRefs.flagged ? fixtureRefs.flagged : null;
@@ -1463,7 +1489,7 @@ function summarizeDeliveredStream(frameMeans, adjDiffs, meta = {}, fixtureRefs =
   };
 }
 
-function analyzeDeliveredVideoAsync(videoPath, { fixtureRefs = null, sourceKind = 'delivered_video', timeoutMs = 60000 } = {}) {
+function analyzeDeliveredVideoAsync(videoPath, { fixtureRefs = null, calibration = null, sourceKind = 'delivered_video', timeoutMs = 60000 } = {}) {
   return new Promise((resolve, reject) => {
     if (!videoPath || typeof videoPath !== 'string') {
       return reject(new Error('Delivered video file not found.'));
@@ -1605,7 +1631,7 @@ function analyzeDeliveredVideoAsync(videoPath, { fixtureRefs = null, sourceKind 
           ...meta,
           file: path.basename(absPath),
           sourceKind,
-        }, fixtureRefs));
+        }, fixtureRefs, calibration));
       });
     });
   });
@@ -1621,7 +1647,7 @@ function parseBitrateKbps(raw) {
   return Math.round(val);
 }
 
-function summarizeDumpAsDelivered(metrics, { label = 'dump.bin', fixtureRefs = null } = {}) {
+function summarizeDumpAsDelivered(metrics, { label = 'dump.bin', fixtureRefs = null, calibration = null } = {}) {
   const pm = metrics && metrics.post_vp8 && metrics.post_vp8.metrics ? metrics.post_vp8.metrics : null;
   const src = (pm && pm.bench2) ? pm : metrics;
   if (!src || !src.bench2 || typeof src.bench2 !== 'object' || Array.isArray(src.bench2)) return null;
@@ -1644,7 +1670,7 @@ function summarizeDumpAsDelivered(metrics, { label = 'dump.bin', fixtureRefs = n
     hold_dup_rel: fin(b2.hold_dup_frames, 0),
   };
   const band = evaluateClipBand(dm);
-  const recommendation = recommendPhysicsLevels(dm);
+  const recommendation = recommendPhysicsLevels(dm, calibration);
   const acc = fixtureRefs && fixtureRefs.accepted ? fixtureRefs.accepted : null;
   const flg = fixtureRefs && fixtureRefs.flagged ? fixtureRefs.flagged : null;
   const refSummary = acc ? {
