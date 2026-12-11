@@ -1209,6 +1209,7 @@
             <button class="btn btn-sm" id="cl_save_cfg" type="button">Save</button>
           </div>
           <p class="cl-hint" id="cl_oracle_state"></p>
+          <p class="cl-hint" id="cl_python_state"></p>
         </details>
       </div>
 
@@ -1239,6 +1240,8 @@
               <input class="inp" type="text" id="cl_f_device" placeholder="phone model, iOS, vcam build">
               <label class="cl-lbl" for="cl_f_notes">Notes</label>
               <input class="inp" type="text" id="cl_f_notes">
+              <label class="cl-lbl" for="cl_f_target" hidden>Analyse file</label>
+              <select class="inp" id="cl_f_target" hidden></select>
             </div>
           </div>
 
@@ -1267,6 +1270,10 @@
             <button class="btn btn-sm" id="cl_save" type="button">Save fields</button>
             <button class="btn btn-sm" id="cl_open_folder" type="button">Open folder</button>
             <button class="btn btn-sm btn-danger" id="cl_delete" type="button">Delete</button>
+            <select class="inp" id="cl_f_profile" aria-label="Profile"></select>
+            <button class="btn btn-sm" id="cl_apply_profile" type="button">Apply profile</button>
+            <button class="btn btn-sm" id="cl_save_profile" type="button">Save profile</button>
+            <button class="btn btn-sm" id="cl_del_profile" type="button">Delete profile</button>
             <span class="cl-hint" id="cl_sub_state"></span>
           </div>
           <div class="cl-gates" id="cl_gates"></div>
@@ -1286,14 +1293,16 @@
           </select>
           <span class="cl-hint num" id="cl_cmp_count"></span>
         </div>
+        <div class="cl-headline" id="cl_headline" hidden></div>
         <div class="cl-warnings" id="cl_warnings"></div>
+        <div class="cl-timelines" id="cl_timelines" hidden></div>
         <div class="panel table-panel">
           <div class="table-wrap">
             <table class="data-table compact">
               <thead>
                 <tr>
                   <th>Feature</th><th>Axis</th><th class="r">Accept md</th><th class="r">Reject md</th>
-                  <th class="r">Delta</th><th class="r">95% CI</th><th class="r">AUC</th>
+                  <th class="r">Ratio</th><th class="r">Delta</th><th class="r">95% CI</th><th class="r">AUC</th>
                   <th class="r">p</th><th class="r">q</th><th>Separates?</th>
                 </tr>
               </thead>

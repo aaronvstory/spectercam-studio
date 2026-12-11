@@ -2044,12 +2044,15 @@ body[data-ui="modern"] #view_study[data-lab-mode="calibration"] > :not(#study_ca
 .cl-drops { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }
 .cl-drop { border: 1.5px dashed #c7ccd4; border-radius: 8px; padding: 18px; text-align: center; cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
 .cl-drop.over { border-color: #2563eb; background: #eff6ff; }
-.cl-actions { align-items: center; gap: 8px; margin-top: 10px; }
+.cl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.cl-actions .inp { width: auto; min-width: 140px; max-width: 220px; height: 28px; font-size: 12px; }
 .cl-gates { display: flex; gap: 16px; margin-top: 10px; }
 .cl-gate { border: 1px solid var(--line, #e3e6ea); border-radius: 8px; padding: 8px 12px; display: flex; gap: 8px; align-items: baseline; }
 .cl-gate.ok { border-color: #86efac; }
 .cl-gate.flag { border-color: #fca5a5; }
 .cl-gate-lbl { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted, #6b7280); }
+.cl-headline { display: flex; flex-wrap: wrap; gap: 12px; margin: 6px 0 10px; }
+.cl-headline-card { border: 1px solid var(--line, #e3e6ea); border-radius: 8px; padding: 8px 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; }
 .cl-warnings { margin: 6px 0 10px; }
 .cl-warn { background: #fffbeb; border-left: 3px solid #f59e0b; padding: 6px 10px; margin: 4px 0; font-size: 12px; }
 .cl-settings { margin-top: 12px; }
@@ -2060,4 +2063,8 @@ tr.sel td { background: #f3f6ff; }
 .cl-traj { display: flex; gap: 18px; margin-top: 12px; flex-wrap: wrap; }
 .cl-traj-item { display: flex; flex-direction: column; gap: 2px; }
 .cl-traj-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted, #6b7280); }
+.cl-timelines { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 12px; }
+.cl-timeline-row { background: var(--g1); border: 1px solid var(--line); border-radius: var(--r); padding: 8px 12px; }
+.cl-timeline-row .cl-traj { margin-top: 6px; }
+.cl-timeline-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink-2); }
 .cl-strata { margin-top: 8px; }

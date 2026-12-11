@@ -15,7 +15,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFile, spawn } = require('child_process');
+const { execFile, spawn, spawnSync } = require('child_process');
 const bench = require('./bench');
 const { writeZip, readZip } = require('./zip');
 
@@ -80,6 +80,7 @@ class ClipLab {
     this.root = path.join(userDataDir, 'clip_lab');
     this.subsDir = path.join(this.root, 'submissions');
     this.configPath = path.join(this.root, 'config.json');
+    this.profilesPath = path.join(this.root, 'profiles.json');
     this.ffmpegPath = opts.ffmpegPath || bench.getFfmpegPath();
     fs.mkdirSync(this.subsDir, { recursive: true });
   }
@@ -103,6 +104,47 @@ class ClipLab {
     return this.meta();
   }
 
+  _probePython(pythonPath) {
+    const p = String(pythonPath || '').trim();
+    if (!p) {
+      return { path: '', ok: false, version: null, numpy: null, error: 'Python path is not configured.' };
+    }
+    const r = spawnSync(
+      p,
+      ['-c', 'import sys,numpy;print(sys.version.split()[0], numpy.__version__)'],
+      {
+        encoding: 'utf8',
+        timeout: 8000,
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+    if (r.error) {
+      const msg = r.error.code === 'ETIMEDOUT'
+        ? 'Python check timed out after 8s.'
+        : (r.error.message || String(r.error));
+      return { path: p, ok: false, version: null, numpy: null, error: msg };
+    }
+    if (r.status !== 0) {
+      const msg = (r.stderr || r.stdout || '').trim()
+        || (r.signal ? `Python terminated by ${r.signal}.` : `Python exited with ${r.status}.`);
+      return { path: p, ok: false, version: null, numpy: null, error: msg };
+    }
+    const line = String(r.stdout || '').trim().split(/\r?\n/).pop() || '';
+    const [version, numpy] = line.trim().split(/\s+/);
+    if (!version || !numpy) {
+      return {
+        path: p,
+        ok: false,
+        version: version || null,
+        numpy: numpy || null,
+        error: (r.stderr || '').trim() || `Unexpected Python probe output: ${line || '(empty)'}`,
+      };
+    }
+    return { path: p, ok: true, version, numpy, error: null };
+  }
+
   meta() {
     const cfg = this.config();
     const tools = path.join(cfg.oracleDir, 'tools');
@@ -116,6 +158,7 @@ class ClipLab {
         compare: fs.existsSync(path.join(tools, 'clip_compare.py')),
         importCorpus: fs.existsSync(path.join(tools, 'import_corpus.py')),
       },
+      python: this._probePython(cfg.pythonPath),
     };
   }
 
@@ -148,7 +191,7 @@ class ClipLab {
     return id;
   }
 
-  list() {
+  _listRows() {
     const ids = fs.readdirSync(this.subsDir, { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => d.name);
@@ -170,7 +213,11 @@ class ClipLab {
       }
     }
     rows.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
-    return { rows, meta: this.meta() };
+    return rows;
+  }
+
+  list() {
+    return { rows: this._listRows(), meta: this.meta() };
   }
 
   create(opts = {}) {
@@ -191,6 +238,7 @@ class ClipLab {
       generation: { image: {}, video: {} },
       post: [],
       transport: { path: '', source_fps: null, obs: {} },
+      analysis_file: null,
       files: [],
       measurements: {},
     };
@@ -338,9 +386,95 @@ class ClipLab {
     return tool;
   }
 
+  _readProfiles() {
+    try {
+      const doc = JSON.parse(fs.readFileSync(this.profilesPath, 'utf8'));
+      if (doc && Array.isArray(doc.profiles)) return doc.profiles;
+    } catch (_) {}
+    return [];
+  }
+
+  _writeProfiles(list) {
+    writeJsonAtomic(this.profilesPath, { profiles: list });
+    return list;
+  }
+
+  _normalizeProfileName(name) {
+    const clean = String(name == null ? '' : name).trim();
+    if (!clean || clean.length > 64) throw new Error('Profile name must be 1–64 characters.');
+    return clean;
+  }
+
+  profiles() {
+    return this._readProfiles();
+  }
+
+  saveProfile(name, patch = {}) {
+    const clean = this._normalizeProfileName(name);
+    const src = (patch && typeof patch === 'object') ? patch : {};
+    const entry = {
+      name: clean,
+      provider: src.provider !== undefined && src.provider !== null ? String(src.provider) : null,
+      flow_step: src.flow_step !== undefined && src.flow_step !== null ? String(src.flow_step) : null,
+      device: (src.device && typeof src.device === 'object' && !Array.isArray(src.device))
+        ? JSON.parse(JSON.stringify(src.device)) : null,
+      transport: (src.transport && typeof src.transport === 'object' && !Array.isArray(src.transport))
+        ? JSON.parse(JSON.stringify(src.transport)) : null,
+      updated_at: nowIso(),
+    };
+    const list = this._readProfiles();
+    const idx = list.findIndex((p) => p.name === clean);
+    if (idx >= 0) list[idx] = entry;
+    else list.push(entry);
+    return this._writeProfiles(list);
+  }
+
+  applyProfile(id, name) {
+    const clean = String(name == null ? '' : name).trim();
+    const prof = this._readProfiles().find((p) => p.name === clean);
+    if (!prof) throw new Error(`Profile not found: ${clean || '(empty)'}`);
+    const m = this.read(id);
+    if (prof.device && typeof prof.device === 'object') {
+      m.device = { ...(m.device || {}), ...prof.device };
+    }
+    if (prof.transport && typeof prof.transport === 'object') {
+      m.transport = { ...(m.transport || {}), ...prof.transport };
+    }
+    if (prof.provider !== null && prof.provider !== undefined && prof.provider !== '') {
+      m.provider = String(prof.provider);
+    }
+    if (prof.flow_step !== null && prof.flow_step !== undefined && prof.flow_step !== '') {
+      m.flow_step = String(prof.flow_step);
+    }
+    return this.write(m);
+  }
+
+  deleteProfile(name) {
+    const clean = String(name == null ? '' : name).trim();
+    const list = this._readProfiles();
+    const idx = list.findIndex((p) => p.name === clean);
+    if (idx < 0) throw new Error(`Profile not found: ${clean || '(empty)'}`);
+    list.splice(idx, 1);
+    return this._writeProfiles(list);
+  }
+
+  setTarget(id, name) {
+    const m = this.read(id);
+    const target = String(name == null ? '' : name).trim();
+    if (!target) throw new Error('Target file name is required.');
+    const hit = (m.files || []).find((f) => f.role === 'delivered' && f.name === target);
+    if (!hit) throw new Error(`Delivered file not found in submission: ${target}`);
+    m.analysis_file = hit.name;
+    return this.write(m);
+  }
+
   _targetFile(m) {
     const files = m.files || [];
     const delivered = files.filter((f) => f.role === 'delivered');
+    if (m.analysis_file) {
+      const picked = delivered.find((f) => f.name === m.analysis_file);
+      if (picked) return picked;
+    }
     const pool = delivered.length ? delivered : files;
     if (!pool.length) throw new Error('No file attached to this submission.');
     return pool[0];
@@ -416,7 +550,7 @@ class ClipLab {
 
   _rowsForCsv(ids = null) {
     const wanted = ids && ids.length ? new Set(ids) : null;
-    const all = this.list().rows.filter((r) => !r.broken && (!wanted || wanted.has(r.id)));
+    const all = this._listRows().filter((r) => !r.broken && (!wanted || wanted.has(r.id)));
     const rows = [];
     for (const row of all) {
       let doc = null;
@@ -443,7 +577,7 @@ class ClipLab {
 
   buildExport(ids = null) {
     const wanted = ids && ids.length ? new Set(ids) : null;
-    const all = this.list().rows.filter((r) => !r.broken && (!wanted || wanted.has(r.id)));
+    const all = this._listRows().filter((r) => !r.broken && (!wanted || wanted.has(r.id)));
     const entries = [];
     const rows = [];
     const featureKeys = this._featureKeys();

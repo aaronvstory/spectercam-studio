@@ -116,6 +116,96 @@ function check(name, fn) {
     console.log('SKIP python-bridge tests: no Oracle workspace at ' + oracle);
   }
 
+  let targetSubId = null;
+  let secondName = null;
+  await check('setTarget() persists delivered target and rejects missing names', async () => {
+    const clip2 = path.join(tmp, 'clip2.mp4');
+    execFileSync(ff, ['-hide_banner', '-v', 'error', '-f', 'lavfi', '-i',
+      'testsrc2=size=480x640:rate=30:duration=1', '-c:v', 'mpeg4', '-metadata', 'title=second', '-y', clip2]);
+    const sub = lab.create({ provider: 'idkit', verdict: 'unknown', session: 'target-test' });
+    targetSubId = sub.id;
+    const ing = await lab.ingestPaths(sub.id, 'delivered', [clip, clip2]);
+    assert.strictEqual(ing.added.length, 2);
+    secondName = ing.added[1].name;
+    const updated = lab.setTarget(sub.id, secondName);
+    assert.strictEqual(updated.analysis_file, secondName);
+    assert.strictEqual(lab.read(sub.id).analysis_file, secondName);
+    assert.strictEqual(lab._targetFile(lab.read(sub.id)).name, secondName);
+    assert.throws(() => lab.setTarget(sub.id, 'missing.mp4'));
+  });
+
+  if (hasOracle && targetSubId && secondName) {
+    await check('analyze() succeeds with manifest.analysis_file set', async () => {
+      const res = await lab.analyze(targetSubId);
+      assert.strictEqual(res.manifest.analysis_file, secondName);
+      assert.strictEqual(res.manifest.measurements.analysed_file, `delivered/${secondName}`);
+      assert.ok(res.features.features.n >= 8);
+    });
+  } else if (!hasOracle) {
+    console.log('SKIP setTarget analyze() test: no Oracle workspace at ' + oracle);
+  }
+
+  await check('profiles save/apply/delete roundtrip', () => {
+    assert.deepStrictEqual(lab.profiles(), []);
+    const saved = lab.saveProfile('  iphone-lab  ', {
+      provider: 'idkit',
+      flow_step: 'smile',
+      device: { phone_model: 'iPhone 15 Pro', ios_version: '17.4' },
+      transport: { path: 'rtmp', source_fps: 30 },
+    });
+    assert.strictEqual(saved.length, 1);
+    assert.strictEqual(saved[0].name, 'iphone-lab');
+    assert.strictEqual(saved[0].device.phone_model, 'iPhone 15 Pro');
+    assert.ok(saved[0].updated_at);
+
+    // Upsert by name; missing fields stay null.
+    const upserted = lab.saveProfile('iphone-lab', {
+      device: { phone_model: 'iPhone 16 Pro' },
+    });
+    assert.strictEqual(upserted.length, 1);
+    assert.strictEqual(upserted[0].provider, null);
+    assert.strictEqual(upserted[0].flow_step, null);
+    assert.strictEqual(upserted[0].transport, null);
+    assert.strictEqual(upserted[0].device.phone_model, 'iPhone 16 Pro');
+
+    const sub = lab.create({ provider: 'other' });
+    const applied = lab.applyProfile(sub.id, 'iphone-lab');
+    assert.strictEqual(applied.device.phone_model, 'iPhone 16 Pro');
+    assert.strictEqual(lab.read(sub.id).device.phone_model, 'iPhone 16 Pro');
+    assert.strictEqual(applied.provider, 'other');
+
+    assert.throws(() => lab.applyProfile(sub.id, 'missing-profile'));
+    assert.throws(() => lab.deleteProfile('missing-profile'));
+    assert.throws(() => lab.saveProfile('   ', {}));
+    assert.throws(() => lab.saveProfile('a'.repeat(65), {}));
+
+    const afterDel = lab.deleteProfile('iphone-lab');
+    assert.deepStrictEqual(afterDel, []);
+    assert.deepStrictEqual(lab.profiles(), []);
+  });
+
+  await check('meta().python reports python/numpy status when available', () => {
+    const m = lab.meta();
+    assert.ok(m.python && typeof m.python === 'object');
+    assert.strictEqual(typeof m.python.path, 'string');
+    assert.strictEqual(typeof m.python.ok, 'boolean');
+    if (m.python.ok) {
+      assert.ok(typeof m.python.version === 'string' && m.python.version.length > 0);
+      assert.ok(typeof m.python.numpy === 'string' && m.python.numpy.length > 0);
+      assert.strictEqual(m.python.error, null);
+    } else {
+      assert.ok(typeof m.python.error === 'string' && m.python.error.length > 0);
+      console.log('SKIP meta().python.ok assertion: ' + m.python.error);
+    }
+
+    const origPath = lab.config().pythonPath;
+    const bad = lab.setConfig({ pythonPath: path.join(tmp, 'no-such-python-bin') });
+    assert.strictEqual(bad.python.ok, false);
+    assert.ok(typeof bad.python.error === 'string' && bad.python.error.length > 0);
+    const restored = lab.setConfig({ pythonPath: origPath });
+    assert.strictEqual(restored.python.path, origPath);
+  });
+
   fs.rmSync(tmp, { recursive: true, force: true });
   if (failures) {
     console.error(`${failures} Clip Lab test(s) failed.`);

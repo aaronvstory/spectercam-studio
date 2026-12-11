@@ -19,9 +19,21 @@
     tab: 'library',
     busy: false,
   };
+  let compareSeq = 0;
 
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const num = (v, d = 2) => (typeof v === 'number' && isFinite(v) ? v.toFixed(d) : '');
+  function median(values) {
+    const xs = (values || []).filter((v) => typeof v === 'number' && isFinite(v)).sort((a, b) => a - b);
+    if (!xs.length) return null;
+    const mid = xs.length >> 1;
+    return xs.length % 2 ? xs[mid] : (xs[mid - 1] + xs[mid]) / 2;
+  }
+  function ratioStr(a, b) {
+    if (typeof a !== 'number' || !isFinite(a) || typeof b !== 'number' || !isFinite(b) || b === 0) return '-';
+    const r = a / b;
+    return isFinite(r) ? `${r.toFixed(1)}x` : '-';
+  }
 
   function sparkline(values, label, color) {
     const xs = (values || []).filter((v) => typeof v === 'number' && isFinite(v));
@@ -62,7 +74,10 @@
       const p = $('cl_pane_' + t);
       if (p) p.classList.toggle('on', t === name);
     });
-    if (name === 'compare') $('cl_cmp_count').textContent = `${S.selected.size} selected`;
+    if (name === 'compare') {
+      $('cl_cmp_count').textContent = `${S.selected.size} selected`;
+      renderCompareHeadline([...S.selected]);
+    }
   }
 
   function gateChips(row) {
@@ -112,6 +127,27 @@
     $('cl_f_session').value = row.session || '';
     $('cl_f_device').value = (row.device && row.device.phone_model) || '';
     $('cl_f_notes').value = row.notes || '';
+    const delivered = (row.files || []).filter((f) => f.role === 'delivered');
+    const targetSel = $('cl_f_target');
+    const targetLbl = document.querySelector('label[for="cl_f_target"]');
+    if (targetSel) {
+      if (!delivered.length) {
+        targetSel.hidden = true;
+        targetSel.innerHTML = '';
+        if (targetLbl) targetLbl.hidden = true;
+      } else {
+        targetSel.hidden = false;
+        if (targetLbl) targetLbl.hidden = false;
+        const chosen = (row.analysis_file && delivered.some((f) => f.name === row.analysis_file))
+          ? row.analysis_file
+          : delivered[0].name;
+        targetSel.innerHTML = delivered.map((f) => {
+          const dims = f.w && f.h ? ` · ${f.w}x${f.h}` : '';
+          return `<option value="${esc(f.name)}">${esc(f.name + dims)}</option>`;
+        }).join('');
+        targetSel.value = chosen;
+      }
+    }
     $('cl_files_tbody').innerHTML = (row.files || []).map((f) => `<tr>
       <td>${esc(f.role)}</td><td class="mono">${esc(f.name)}</td>
       <td class="mono">${esc(String(f.sha256 || '').slice(0, 12))}</td>
@@ -137,7 +173,11 @@
     const r = await api.clipLabList();
     if (!r || r.rows === undefined) throw new Error((r && r.error) || 'Could not read submissions.');
     S.rows = r.rows;
-    S.meta = r.meta || S.meta;
+    if (r.meta) {
+      S.meta = (r.meta.python === undefined && S.meta && S.meta.python)
+        ? { ...r.meta, python: S.meta.python }
+        : r.meta;
+    }
     renderConfig();
     if (keepCurrent && S.current) {
       const row = S.rows.find((x) => x.id === S.current);
@@ -148,15 +188,55 @@
 
   function renderConfig() {
     const meta = S.meta || {};
-    if (!meta.config) return;
-    $('cl_oracle').value = meta.config.oracleDir || '';
-    $('cl_python').value = meta.config.pythonPath || '';
-    const o = meta.oracle || {};
-    const ok = o.features && o.compare;
-    $('cl_oracle_state').textContent = ok
-      ? 'Oracle tools found: clip_features.py, clip_compare.py'
-      : 'Oracle tools missing. Point at the folder that contains tools/clip_features.py.';
-    $('cl_oracle_state').dataset.kind = ok ? 'ok' : 'warn';
+    if (meta.config) {
+      $('cl_oracle').value = meta.config.oracleDir || '';
+      $('cl_python').value = meta.config.pythonPath || '';
+      const o = meta.oracle || {};
+      const ok = o.features && o.compare;
+      $('cl_oracle_state').textContent = ok
+        ? 'Oracle tools found: clip_features.py, clip_compare.py'
+        : 'Oracle tools missing. Point at the folder that contains tools/clip_features.py.';
+      $('cl_oracle_state').dataset.kind = ok ? 'ok' : 'warn';
+    }
+    const pyEl = $('cl_python_state');
+    if (pyEl && meta.python) {
+      const py = meta.python;
+      if (py.ok) {
+        pyEl.textContent = `Python ${py.version || ''} · numpy ${py.numpy || ''}`.trim();
+        pyEl.dataset.kind = 'ok';
+      } else {
+        pyEl.textContent = py.error || 'Python unavailable.';
+        pyEl.dataset.kind = 'warn';
+      }
+    }
+  }
+
+  function extractProfileNames(res) {
+    if (!res || res.ok === false) return [];
+    const raw = Array.isArray(res) ? res
+      : Array.isArray(res.profiles) ? res.profiles
+      : (res.profiles && typeof res.profiles === 'object') ? Object.keys(res.profiles)
+      : (typeof res === 'object') ? Object.keys(res).filter((k) => k !== 'ok' && k !== 'error')
+      : [];
+    return raw
+      .map((p) => (typeof p === 'string' ? p : (p && p.name ? String(p.name) : '')))
+      .filter(Boolean);
+  }
+
+  async function refreshProfiles(selectName) {
+    const sel = $('cl_f_profile');
+    if (!sel || !api.clipLabProfiles) return;
+    try {
+      const prev = selectName !== undefined ? selectName : sel.value;
+      const r = await api.clipLabProfiles();
+      const names = extractProfileNames(r);
+      if (!names.length) {
+        sel.innerHTML = '<option value="">No profiles</option>';
+      } else {
+        sel.innerHTML = names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+        if (prev && names.includes(prev)) sel.value = prev;
+      }
+    } catch (_) {}
   }
 
   async function openRow(id) {
@@ -247,16 +327,93 @@
     });
   }
 
-  async function runCompare() {
-    const ids = [...S.selected];
-    if (!ids.length) {
-      $('cl_warnings').innerHTML = '<p class="cl-hint">Select submissions in the Library first.</p>';
+  async function renderCompareTimelines(ids) {
+    const box = $('cl_timelines');
+    if (!box) return;
+    const seq = ++compareSeq;
+    if (!ids || !ids.length || !api.clipLabTrajectory) {
+      box.hidden = true;
+      box.innerHTML = '';
       return;
     }
-    const strata = $('cl_strata').value;
-    const r = await api.clipLabCompare(ids, strata);
-    if (!r || r.ok === false) {
-      $('cl_warnings').innerHTML = `<p class="cl-hint">${esc((r && r.error) || 'Compare failed.')}</p>`;
+    const results = await Promise.all(
+      ids.map((id) => api.clipLabTrajectory(id).catch(() => null).then((r) => ({ id, r })))
+    );
+    if (seq !== compareSeq) return;
+    const rowsHtml = [];
+    for (const { id, r } of results) {
+      const t = r && r.ok !== false && r.trajectory;
+      if (!t) continue;
+      const lib = S.rows.find((x) => x.id === id);
+      const verdict = (lib && lib.verdict) || 'unknown';
+      rowsHtml.push(`<div class="cl-timeline-row">
+        <div class="cl-timeline-head"><span class="mono">${esc(id)}</span> <span class="cl-verdict ${esc(verdict)}">${esc(verdict)}</span></div>
+        <div class="cl-traj">${sparkline(t.y, 'luma', '#2563eb')}${sparkline(t.diff, 'frame diff', '#dc2626')}${sparkline(t.lap, 'sharpness', '#059669')}</div>
+      </div>`);
+    }
+    if (!rowsHtml.length) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = rowsHtml.join('');
+  }
+
+  function readGateValue(row, key) {
+    const m = row && row.measurements;
+    if (m && typeof m[key] === 'number' && isFinite(m[key])) return m[key];
+    const g = row && row.gate;
+    if (g && typeof g[key] === 'number' && isFinite(g[key])) return g[key];
+    return null;
+  }
+
+  function renderCompareHeadline(ids) {
+    const box = $('cl_headline');
+    if (!box) return;
+    const idSet = new Set(ids || []);
+    const picked = idSet.size ? S.rows.filter((r) => idSet.has(r.id)) : [];
+    if (!picked.length) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    const accRows = picked.filter((r) => r.verdict === 'accept');
+    const rejRows = picked.filter((r) => r.verdict === 'reject');
+    box.hidden = false;
+    box.innerHTML = GATES.map((g) => {
+      const accVals = accRows.map((r) => readGateValue(r, g.key)).filter((v) => v !== null);
+      const rejVals = rejRows.map((r) => readGateValue(r, g.key)).filter((v) => v !== null);
+      const accMd = median(accVals);
+      const rejMd = median(rejVals);
+      const emptyNote = (!accVals.length || !rejVals.length)
+        ? `<span class="cl-hint num">(${accVals.length} accept / ${rejVals.length} reject)</span>`
+        : '';
+      return `<div class="cl-headline-card" title="${esc(g.key)}">
+        <span class="cl-gate-lbl">${esc(g.label)}</span>
+        <span class="num"><span class="cl-verdict accept">accept</span> ${accMd === null ? '-' : num(accMd, 3)}</span>
+        <span class="num"><span class="cl-verdict reject">reject</span> ${rejMd === null ? '-' : num(rejMd, 3)}</span>
+        <strong class="num">${esc(ratioStr(accMd, rejMd))}</strong>
+        ${emptyNote}
+      </div>`;
+    }).join('');
+  }
+
+  async function runCompare() {
+    const ids = [...S.selected];
+    renderCompareHeadline(ids);
+    let r = null;
+    let errMsg = '';
+    if (!ids.length) {
+      errMsg = 'Select submissions in the Library first.';
+    } else {
+      const strata = $('cl_strata').value;
+      r = await api.clipLabCompare(ids, strata);
+      if (!r || r.ok === false) errMsg = (r && r.error) || 'Compare failed.';
+    }
+    if (errMsg) {
+      $('cl_warnings').innerHTML = `<p class="cl-hint">${esc(errMsg)}</p>`;
+      await renderCompareTimelines([]);
       return;
     }
     const rows = r.features || [];
@@ -283,6 +440,7 @@
       <td>${esc(f.axis)}</td>
       <td class="r num">${num(f.median_accept, 3)}</td>
       <td class="r num">${num(f.median_reject, 3)}</td>
+      <td class="r num">${esc(ratioStr(f.median_accept, f.median_reject))}</td>
       <td class="r num">${num(f.delta, 3)}</td>
       <td class="r num">[${num(f.delta_ci[0], 2)}, ${num(f.delta_ci[1], 2)}]</td>
       <td class="r num">${num(f.auc, 3)}</td>
@@ -290,6 +448,7 @@
       <td class="r num">${num(f.q, 3)}</td>
       <td>${f.separates ? '<span class="cl-chip ok">yes</span>' : ''}</td>
     </tr>`).join('');
+    await renderCompareTimelines(r.used || []);
   }
 
   function boot() {
@@ -353,6 +512,78 @@
       } else if (r && r.error) setState(r.error, 'error');
     };
     $('cl_save').onclick = saveFields;
+    const targetSel = $('cl_f_target');
+    if (targetSel) {
+      targetSel.onchange = async () => {
+        if (!S.current || !api.clipLabSetTarget) return;
+        try {
+          const val = targetSel.value;
+          const r = await api.clipLabSetTarget(S.current, val);
+          if (r && (r.ok === false || r.error)) throw new Error(r.error || 'Could not set analysis file.');
+          await refresh(true);
+          setState(`Analysis file: ${val}`, 'ok');
+        } catch (e) {
+          setState(e.message || String(e), 'error');
+        }
+      };
+    }
+    const applyProfBtn = $('cl_apply_profile');
+    if (applyProfBtn) {
+      applyProfBtn.onclick = async () => {
+        if (!S.current || !api.clipLabApplyProfile) return;
+        const name = ($('cl_f_profile') && $('cl_f_profile').value) || '';
+        if (!name) return setState('No profile selected.', 'error');
+        try {
+          const r = await api.clipLabApplyProfile(S.current, name);
+          if (r && (r.ok === false || r.error)) throw new Error(r.error || 'Could not apply profile.');
+          await refresh(true);
+          await refreshProfiles(name);
+          setState(`Applied profile: ${name}`, 'ok');
+        } catch (e) {
+          setState(e.message || String(e), 'error');
+        }
+      };
+    }
+    const saveProfBtn = $('cl_save_profile');
+    if (saveProfBtn) {
+      saveProfBtn.onclick = async () => {
+        if (!api.clipLabSaveProfile) return;
+        const raw = window.prompt('Profile name:');
+        const name = raw ? raw.trim() : '';
+        if (!name) return;
+        try {
+          const patch = {
+            provider: $('cl_f_provider').value,
+            flow_step: $('cl_f_flow').value.trim(),
+            device: { phone_model: $('cl_f_device').value.trim() },
+            transport: {},
+          };
+          const r = await api.clipLabSaveProfile(name, patch);
+          if (r && (r.ok === false || r.error)) throw new Error(r.error || 'Could not save profile.');
+          await refreshProfiles(name);
+          setState(`Saved profile: ${name}`, 'ok');
+        } catch (e) {
+          setState(e.message || String(e), 'error');
+        }
+      };
+    }
+    const delProfBtn = $('cl_del_profile');
+    if (delProfBtn) {
+      delProfBtn.onclick = async () => {
+        if (!api.clipLabDeleteProfile) return;
+        const name = ($('cl_f_profile') && $('cl_f_profile').value) || '';
+        if (!name) return setState('No profile selected.', 'error');
+        if (!confirm(`Delete profile "${name}"?`)) return;
+        try {
+          const r = await api.clipLabDeleteProfile(name);
+          if (r && (r.ok === false || r.error)) throw new Error(r.error || 'Could not delete profile.');
+          await refreshProfiles();
+          setState(`Deleted profile: ${name}`, 'ok');
+        } catch (e) {
+          setState(e.message || String(e), 'error');
+        }
+      };
+    }
     $('cl_analyze').onclick = runAnalysis;
     $('cl_open_folder').onclick = () => S.current && api.clipLabOpenFolder(S.current);
     $('cl_delete').onclick = async () => {
@@ -369,6 +600,9 @@
       const r = await api.clipLabConfig({ oracleDir: $('cl_oracle').value.trim(), pythonPath: $('cl_python').value.trim() });
       S.meta = r;
       renderConfig();
+      if ((!r || r.python === undefined) && api.clipLabMeta) {
+        api.clipLabMeta().then((m) => { if (m) { S.meta = m; renderConfig(); } }).catch(() => {});
+      }
     };
     $('cl_pick_oracle').onclick = async () => {
       const dir = await api.pickDirectory({ title: 'Select the Oracle workspace folder' });
@@ -382,12 +616,15 @@
         b.addEventListener('click', () => {
           setTab(S.tab);
           refresh(true).catch(() => {});
+          refreshProfiles().catch(() => {});
           api.clipLabMeta().then((m) => { S.meta = m; renderConfig(); }).catch(() => {});
         });
       }
     });
 
     refresh(false).catch(() => {});
+    refreshProfiles().catch(() => {});
+    if (api.clipLabMeta) api.clipLabMeta().then((m) => { if (m) { S.meta = m; renderConfig(); } }).catch(() => {});
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
