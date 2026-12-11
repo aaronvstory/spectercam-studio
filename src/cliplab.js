@@ -23,6 +23,7 @@ const SCHEMA_VERSION = 1;
 const ROLE_DIRS = { source: 'source', delivered: 'delivered' };
 const FEATURE_VERSION = 'v1';
 const MAX_INGEST_BYTES = 512 * 1024 * 1024;
+const PYTHON_PROBE_TTL_MS = 60 * 1000;
 
 function nowIso(d = new Date()) {
   return d.toISOString().replace(/\.\d+Z$/, 'Z');
@@ -82,6 +83,7 @@ class ClipLab {
     this.configPath = path.join(this.root, 'config.json');
     this.profilesPath = path.join(this.root, 'profiles.json');
     this.ffmpegPath = opts.ffmpegPath || bench.getFfmpegPath();
+    this._pythonCache = null;
     fs.mkdirSync(this.subsDir, { recursive: true });
   }
 
@@ -96,9 +98,13 @@ class ClipLab {
   }
 
   setConfig(patch = {}) {
-    const next = { ...this.config() };
+    const cur = this.config();
+    const next = { ...cur };
     if (typeof patch.oracleDir === 'string') next.oracleDir = patch.oracleDir;
-    if (typeof patch.pythonPath === 'string') next.pythonPath = patch.pythonPath;
+    if (typeof patch.pythonPath === 'string') {
+      if (patch.pythonPath !== cur.pythonPath) this._pythonCache = null;
+      next.pythonPath = patch.pythonPath;
+    }
     if (typeof patch.lastExportDir === 'string') next.lastExportDir = patch.lastExportDir;
     writeJsonAtomic(this.configPath, next);
     return this.meta();
@@ -108,6 +114,15 @@ class ClipLab {
     const p = String(pythonPath || '').trim();
     if (!p) {
       return { path: '', ok: false, version: null, numpy: null, error: 'Python path is not configured.' };
+    }
+    const cached = this._pythonCache;
+    if (
+      cached
+      && cached.result
+      && (cached.path !== undefined ? cached.path : cached.result.path) === p
+    ) {
+      const age = Date.now() - cached.at;
+      if (age >= 0 && age < PYTHON_PROBE_TTL_MS) return cached.result;
     }
     const r = spawnSync(
       p,
@@ -120,29 +135,33 @@ class ClipLab {
         stdio: ['ignore', 'pipe', 'pipe'],
       }
     );
+    let result;
     if (r.error) {
       const msg = r.error.code === 'ETIMEDOUT'
         ? 'Python check timed out after 8s.'
         : (r.error.message || String(r.error));
-      return { path: p, ok: false, version: null, numpy: null, error: msg };
-    }
-    if (r.status !== 0) {
+      result = { path: p, ok: false, version: null, numpy: null, error: msg };
+    } else if (r.status !== 0) {
       const msg = (r.stderr || r.stdout || '').trim()
         || (r.signal ? `Python terminated by ${r.signal}.` : `Python exited with ${r.status}.`);
-      return { path: p, ok: false, version: null, numpy: null, error: msg };
+      result = { path: p, ok: false, version: null, numpy: null, error: msg };
+    } else {
+      const line = String(r.stdout || '').trim().split(/\r?\n/).pop() || '';
+      const [version, numpy] = line.trim().split(/\s+/);
+      if (!version || !numpy) {
+        result = {
+          path: p,
+          ok: false,
+          version: version || null,
+          numpy: numpy || null,
+          error: (r.stderr || '').trim() || `Unexpected Python probe output: ${line || '(empty)'}`,
+        };
+      } else {
+        result = { path: p, ok: true, version, numpy, error: null };
+      }
     }
-    const line = String(r.stdout || '').trim().split(/\r?\n/).pop() || '';
-    const [version, numpy] = line.trim().split(/\s+/);
-    if (!version || !numpy) {
-      return {
-        path: p,
-        ok: false,
-        version: version || null,
-        numpy: numpy || null,
-        error: (r.stderr || '').trim() || `Unexpected Python probe output: ${line || '(empty)'}`,
-      };
-    }
-    return { path: p, ok: true, version, numpy, error: null };
+    this._pythonCache = { path: p, at: Date.now(), result };
+    return result;
   }
 
   meta() {
