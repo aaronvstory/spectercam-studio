@@ -1168,15 +1168,19 @@
         <button class="fpill on" type="button" data-cltab="library">Library</button>
         <button class="fpill" type="button" data-cltab="submission">Submission</button>
         <button class="fpill" type="button" data-cltab="compare">Compare</button>
+        <span class="cl-hint cl-sub-state" id="cl_sub_state"></span>
       </div>
 
       <div class="cl-pane on" id="cl_pane_library">
         <div class="flx-row cl-toolbar">
           <input class="inp" type="text" id="cl_search" placeholder="Filter by id, provider, session, notes...">
+          <button class="btn btn-sm" id="cl_view_toggle" type="button">Table</button>
+          <button class="btn btn-sm" id="cl_analyze_all" type="button">Analyse all</button>
           <button class="btn btn-sm" id="cl_refresh" type="button">Refresh</button>
           <span class="cl-hint num" id="cl_count"></span>
         </div>
-        <div class="panel table-panel">
+        <div class="cl-gallery" id="cl_gallery"></div>
+        <div class="panel table-panel" id="cl_table_panel" hidden>
           <div class="table-wrap">
             <table class="data-table compact">
               <thead>
@@ -1274,7 +1278,6 @@
             <button class="btn btn-sm" id="cl_apply_profile" type="button">Apply profile</button>
             <button class="btn btn-sm" id="cl_save_profile" type="button">Save profile</button>
             <button class="btn btn-sm" id="cl_del_profile" type="button">Delete profile</button>
-            <span class="cl-hint" id="cl_sub_state"></span>
           </div>
           <div class="cl-gates" id="cl_gates"></div>
           <div class="cl-traj" id="cl_traj" hidden></div>

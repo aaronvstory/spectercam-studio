@@ -24,6 +24,11 @@ const ROLE_DIRS = { source: 'source', delivered: 'delivered' };
 const FEATURE_VERSION = 'v1';
 const MAX_INGEST_BYTES = 512 * 1024 * 1024;
 const PYTHON_PROBE_TTL_MS = 60 * 1000;
+const ANALYZER_SCRIPTS = {
+  features: 'clip_features.py',
+  compare: 'clip_compare.py',
+  corpus: 'import_corpus.py',
+};
 
 function nowIso(d = new Date()) {
   return d.toISOString().replace(/\.\d+Z$/, 'Z');
@@ -83,6 +88,7 @@ class ClipLab {
     this.configPath = path.join(this.root, 'config.json');
     this.profilesPath = path.join(this.root, 'profiles.json');
     this.ffmpegPath = opts.ffmpegPath || bench.getFfmpegPath();
+    this.resourcesPath = opts.resourcesPath || null;
     this._pythonCache = null;
     fs.mkdirSync(this.subsDir, { recursive: true });
   }
@@ -164,20 +170,42 @@ class ClipLab {
     return result;
   }
 
+  _bundledToolPath() {
+    const binName = process.platform === 'win32' ? 'clip-tool.exe' : 'clip-tool';
+    const candidate = this.resourcesPath
+      ? path.join(this.resourcesPath, 'tools', binName)
+      : path.join(__dirname, '..', 'vendor', 'clip-tool', binName);
+    let ok = false;
+    try {
+      const st = fs.statSync(candidate);
+      ok = st.isFile() && st.size > 0;
+    } catch (_) {
+      ok = false;
+    }
+    return { bundled: ok, path: candidate, ok };
+  }
+
   meta() {
     const cfg = this.config();
     const tools = path.join(cfg.oracleDir, 'tools');
+    const oracle = {
+      dir: cfg.oracleDir,
+      features: fs.existsSync(path.join(tools, 'clip_features.py')),
+      compare: fs.existsSync(path.join(tools, 'clip_compare.py')),
+      importCorpus: fs.existsSync(path.join(tools, 'import_corpus.py')),
+    };
+    const python = this._probePython(cfg.pythonPath);
+    const bundled = this._bundledToolPath();
+    const tool = bundled.ok
+      ? { bundled: true, path: bundled.path, ok: true }
+      : { bundled: false, path: cfg.pythonPath, ok: Boolean(python.ok && oracle.features && oracle.compare) };
     return {
       root: this.root,
       submissionsDir: this.subsDir,
       config: cfg,
-      oracle: {
-        dir: cfg.oracleDir,
-        features: fs.existsSync(path.join(tools, 'clip_features.py')),
-        compare: fs.existsSync(path.join(tools, 'clip_compare.py')),
-        importCorpus: fs.existsSync(path.join(tools, 'import_corpus.py')),
-      },
-      python: this._probePython(cfg.pythonPath),
+      oracle,
+      python,
+      tool,
     };
   }
 
@@ -319,9 +347,54 @@ class ClipLab {
     });
   }
 
+  _writeThumb(videoPath, thumbPath) {
+    const run = (ss) => new Promise((resolve) => {
+      try { fs.mkdirSync(path.dirname(thumbPath), { recursive: true }); } catch (_) { return resolve(false); }
+      const tmp = `${thumbPath}.tmp_${process.pid}_${crypto.randomBytes(3).toString('hex')}.jpg`;
+      execFile(this.ffmpegPath, [
+        '-hide_banner', '-loglevel', 'error',
+        '-ss', String(ss),
+        '-i', videoPath,
+        '-frames:v', '1',
+        '-vf', 'scale=240:-2',
+        '-y', tmp,
+      ], {
+        timeout: 15000,
+        windowsHide: true,
+      }, (err) => {
+        if (err) {
+          try { fs.unlinkSync(tmp); } catch (_) {}
+          return resolve(false);
+        }
+        try {
+          const st = fs.statSync(tmp);
+          if (st.isFile() && st.size > 0) {
+            fs.renameSync(tmp, thumbPath);
+            return resolve(true);
+          }
+        } catch (_) {}
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        resolve(false);
+      });
+    });
+    return run(1).then((ok) => (ok ? true : run(0)));
+  }
+
+  thumb(id) {
+    const p = path.join(this._subDir(id), 'analysis', 'thumb.jpg');
+    try {
+      const st = fs.statSync(p);
+      if (!st.isFile() || st.size === 0) return null;
+      return `data:image/jpeg;base64,${fs.readFileSync(p).toString('base64')}`;
+    } catch (_) {
+      return null;
+    }
+  }
+
   async ingestPaths(id, role, filePaths) {
     const m = this.read(id);
     const dirName = ROLE_DIRS[role] || 'delivered';
+    const thumbPath = path.join(this._subDir(id), 'analysis', 'thumb.jpg');
     const added = [];
     for (const raw of filePaths || []) {
       if (!raw) continue;
@@ -339,8 +412,9 @@ class ClipLab {
         name = `${slugify(path.basename(raw))}_${n}${ext}`;
       }
       const rel = `${dirName}/${name}`;
-      copyFileAtomic(raw, path.join(this._subDir(id), rel));
-      const meta = await this.probe(path.join(this._subDir(id), rel));
+      const absDest = path.join(this._subDir(id), rel);
+      copyFileAtomic(raw, absDest);
+      const meta = await this.probe(absDest);
       const rec = {
         role: dirName,
         name,
@@ -359,15 +433,19 @@ class ClipLab {
       };
       m.files = [...(m.files || []), rec];
       added.push(rec);
+      if (dirName === 'delivered' && !fs.existsSync(thumbPath)) {
+        await this._writeThumb(absDest, thumbPath);
+      }
     }
     this.write(m);
     return { ok: true, added, manifest: this.read(id) };
   }
 
-  _python(args, { stdin = null, timeoutMs = 15 * 60 * 1000 } = {}) {
-    const cfg = this.config();
+  _spawnJson(cmd, args, { stdin = null, timeoutMs = 15 * 60 * 1000, env = null, label = 'Analyzer' } = {}) {
     return new Promise((resolve, reject) => {
-      const proc = spawn(cfg.pythonPath, args, { windowsHide: true });
+      const spawnOpts = { windowsHide: true };
+      if (env) spawnOpts.env = env;
+      const proc = spawn(cmd, args, spawnOpts);
       let out = '';
       let err = '';
       let timedOut = false;
@@ -377,23 +455,50 @@ class ClipLab {
       }, timeoutMs);
       proc.stdout.on('data', (d) => { out += d.toString('utf8'); });
       proc.stderr.on('data', (d) => { err += d.toString('utf8'); });
+      proc.stdin.on('error', () => {});
       proc.on('error', (e) => {
         clearTimeout(timer);
-        reject(new Error(`Could not start Python (${cfg.pythonPath}): ${e.message}`));
+        reject(new Error(`Could not start ${label} (${cmd}): ${e.message}`));
       });
       proc.on('close', (code) => {
         clearTimeout(timer);
-        if (timedOut) return reject(new Error('Python analysis timed out.'));
-        if (code !== 0) return reject(new Error(err.trim() || `Python exited with ${code}.`));
+        if (timedOut) return reject(new Error(`${label} analysis timed out.`));
+        if (code !== 0) return reject(new Error(err.trim() || `${label} exited with ${code}.`));
         try {
           resolve(JSON.parse(out));
         } catch (e) {
-          reject(new Error(`Python returned non-JSON: ${e.message}`));
+          reject(new Error(`${label} returned non-JSON: ${e.message}`));
         }
       });
       if (stdin !== null) proc.stdin.end(JSON.stringify(stdin));
       else proc.stdin.end();
     });
+  }
+
+  _python(args, { stdin = null, timeoutMs = 15 * 60 * 1000 } = {}) {
+    const cfg = this.config();
+    return this._spawnJson(cfg.pythonPath, args, {
+      stdin,
+      timeoutMs,
+      env: { ...process.env, FFMPEG_BIN: this.ffmpegPath || bench.getFfmpegPath() },
+      label: 'Python',
+    });
+  }
+
+  async _runAnalyzer(args, { stdin = null, timeoutMs = 15 * 60 * 1000 } = {}) {
+    const bundled = this._bundledToolPath();
+    if (bundled.ok) {
+      return this._spawnJson(bundled.path, args, {
+        stdin,
+        timeoutMs,
+        env: { ...process.env, FFMPEG_BIN: this.ffmpegPath || bench.getFfmpegPath() },
+        label: 'clip-tool',
+      });
+    }
+    const [cmd, ...rest] = args || [];
+    const script = ANALYZER_SCRIPTS[cmd];
+    if (!script) throw new Error(`Unknown analyzer command: ${cmd || '(empty)'}`);
+    return this._python([this._tool(script), ...rest], { stdin, timeoutMs });
   }
 
   _tool(name) {
@@ -503,7 +608,7 @@ class ClipLab {
     const m = this.read(id);
     const rec = this._targetFile(m);
     const abs = path.join(this._subDir(id), rec.path);
-    const result = await this._python([this._tool('clip_features.py'), abs, '--trajectory']);
+    const result = await this._runAnalyzer(['features', abs, '--trajectory']);
     if (result.error) throw new Error(result.error);
     const trajectory = result.trajectory || null;
     delete result.trajectory;
@@ -524,6 +629,20 @@ class ClipLab {
     return { ok: true, manifest: m, features: result };
   }
 
+  async analyzeAll(ids = []) {
+    const analysed = [];
+    const failed = [];
+    for (const id of Array.isArray(ids) ? ids : []) {
+      try {
+        await this.analyze(id);
+        analysed.push(id);
+      } catch (e) {
+        failed.push({ id, error: (e && e.message) ? e.message : String(e) });
+      }
+    }
+    return { ok: true, analysed, failed };
+  }
+
   async compare(ids, strata = '') {
     const items = [];
     for (const id of ids || []) {
@@ -541,7 +660,7 @@ class ClipLab {
       });
     }
     if (!items.length) throw new Error('None of the selected submissions has an analysis yet.');
-    const res = await this._python([this._tool('clip_compare.py'), '--items', '-'], { stdin: { items, strata } });
+    const res = await this._runAnalyzer(['compare', '--items', '-'], { stdin: { items, strata } });
     if (res.error) throw new Error(res.error);
     return { ...res, used: items.map((i) => i.id), skipped: (ids || []).filter((id) => !items.some((i) => i.id === id)) };
   }
@@ -549,8 +668,8 @@ class ClipLab {
   async importCorpus() {
     const cfg = this.config();
     const corpusRoot = path.join(cfg.oracleDir, 'corpus');
-    const res = await this._python(
-      [this._tool('import_corpus.py'), '--root', corpusRoot, '--out', this.subsDir, '--json'],
+    const res = await this._runAnalyzer(
+      ['corpus', '--root', corpusRoot, '--out', this.subsDir, '--json'],
       { timeoutMs: 60 * 60 * 1000 }
     );
     return { ok: true, ...res };

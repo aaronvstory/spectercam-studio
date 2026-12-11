@@ -754,7 +754,10 @@ app.whenReady().then(async () => {
   fixtureMgr = new FixtureManager({ userDataDir: userData });
   studyStore = new studyMod.StudyStore(userData);
   calStore = new calMod.CalibrationStore(userData);
-  clipLab = new ClipLab(userData, { ffmpegPath: bench.getFfmpegPath() });
+  clipLab = new ClipLab(userData, {
+    ffmpegPath: bench.getFfmpegPath(),
+    resourcesPath: app.isPackaged ? process.resourcesPath : null,
+  });
   // Pre-warm fixture metrics in the background so Pass vs Fail + Clip Gate are instant
   fixtureMgr.getReferences(loadSettings()).catch(() => {});
 
@@ -1117,6 +1120,8 @@ app.whenReady().then(async () => {
   clipLabHandler('studio:clipLabApplyProfile', async ({ id, name }) => ({ ok: true, manifest: clipLab.applyProfile(id, name) }));
   clipLabHandler('studio:clipLabDeleteProfile', async ({ name }) => ({ ok: true, profiles: clipLab.deleteProfile(name) }));
   clipLabHandler('studio:clipLabAnalyze', async ({ id }) => clipLab.analyze(id));
+  clipLabHandler('studio:clipLabAnalyzeAll', async ({ ids }) => clipLab.analyzeAll(ids || []));
+  clipLabHandler('studio:clipLabThumb', async ({ id }) => ({ ok: true, dataUrl: clipLab.thumb(id) }));
   clipLabHandler('studio:clipLabCompare', async ({ ids, strata }) => clipLab.compare(ids || [], strata || ''));
   clipLabHandler('studio:clipLabCorpus', async () => clipLab.importCorpus());
   clipLabHandler('studio:clipLabOpenFolder', async ({ id }) => {

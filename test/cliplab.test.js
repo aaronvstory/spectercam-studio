@@ -62,10 +62,12 @@ function check(name, fn) {
   // A real clip for ingest + analysis: 1 s of testsrc at the delivery geometry.
   const clip = path.join(tmp, 'clip.mp4');
   const ff = bench.getFfmpegPath();
+  let ingestedSubId = null;
   await check('ingest hashes, stores and probes a clip', async () => {
     execFileSync(ff, ['-hide_banner', '-v', 'error', '-f', 'lavfi', '-i',
       'testsrc2=size=480x640:rate=30:duration=1', '-c:v', 'mpeg4', '-y', clip]);
     const row = lab.list().rows[0];
+    ingestedSubId = row.id;
     const res = await lab.ingestPaths(row.id, 'delivered', [clip]);
     assert.strictEqual(res.added.length, 1);
     const rec = res.added[0];
@@ -82,6 +84,20 @@ function check(name, fn) {
     assert.strictEqual(res.added.length, 0);
   });
 
+  await check('thumb() returns a JPEG dataUrl for an ingested clip', () => {
+    const thumbPath = path.join(lab.subsDir, ingestedSubId, 'analysis', 'thumb.jpg');
+    const dataUrl = lab.thumb(ingestedSubId);
+    if (!fs.existsSync(thumbPath)) {
+      assert.strictEqual(dataUrl, null);
+      console.log('SKIP thumb() dataUrl assertion: ffmpeg did not produce thumb.jpg');
+      return;
+    }
+    assert.strictEqual(typeof dataUrl, 'string');
+    assert.ok(dataUrl.startsWith('data:image/jpeg;base64,'), 'expected JPEG dataUrl');
+    const raw = Buffer.from(dataUrl.slice('data:image/jpeg;base64,'.length), 'base64');
+    assert.ok(raw.length > 2 && raw[0] === 0xff && raw[1] === 0xd8, 'expected valid JPEG bytes');
+  });
+
   await check('export zip carries manifest + media, import merges by folder', async () => {
     const buf = lab.exportZip(null);
     const names = readZip(buf).map((e) => e.name);
@@ -96,24 +112,23 @@ function check(name, fn) {
 
   const oracle = process.env.SPCAM_ORACLE_DIR || path.join(os.homedir(), 'code', 'Oracle');
   const hasOracle = fs.existsSync(path.join(oracle, 'tools', 'clip_features.py'));
-  if (hasOracle) {
+  const hasAnalyzer = Boolean(lab.meta().tool.bundled || hasOracle);
+  if (hasAnalyzer) {
     await check('analyze() produces corpus features and gate measurements', async () => {
-      const row = lab.list().rows[0];
-      const res = await lab.analyze(row.id);
+      const res = await lab.analyze(ingestedSubId);
       assert.ok(res.features.features.n >= 8);
-      const doc = JSON.parse(fs.readFileSync(path.join(lab.subsDir, row.id, 'analysis', 'features.json'), 'utf8'));
+      const doc = JSON.parse(fs.readFileSync(path.join(lab.subsDir, ingestedSubId, 'analysis', 'features.json'), 'utf8'));
       assert.strictEqual(doc.features_version, 'v1');
       assert.ok(typeof doc.features.y_std === 'number');
     });
     await check('compare() returns the corpus statistic shape', async () => {
-      const row = lab.list().rows[0];
-      lab.update(row.id, { verdict: 'accept' });
-      const res = await lab.compare([row.id]);
+      lab.update(ingestedSubId, { verdict: 'accept' });
+      const res = await lab.compare([ingestedSubId]);
       assert.ok(res.n, 'no n block');
       assert.strictEqual(res.n.accept, 1);
     });
   } else {
-    console.log('SKIP python-bridge tests: no Oracle workspace at ' + oracle);
+    console.log('SKIP analyzer tests: no bundled clip-tool and no Oracle workspace at ' + oracle);
   }
 
   let targetSubId = null;
@@ -134,15 +149,25 @@ function check(name, fn) {
     assert.throws(() => lab.setTarget(sub.id, 'missing.mp4'));
   });
 
-  if (hasOracle && targetSubId && secondName) {
+  if (hasAnalyzer && targetSubId && secondName) {
     await check('analyze() succeeds with manifest.analysis_file set', async () => {
       const res = await lab.analyze(targetSubId);
       assert.strictEqual(res.manifest.analysis_file, secondName);
       assert.strictEqual(res.manifest.measurements.analysed_file, `delivered/${secondName}`);
       assert.ok(res.features.features.n >= 8);
     });
-  } else if (!hasOracle) {
-    console.log('SKIP setTarget analyze() test: no Oracle workspace at ' + oracle);
+    await check('analyzeAll() analyses two submissions and collects per-id errors', async () => {
+      const emptySub = lab.create({ provider: 'idkit', verdict: 'unknown', session: 'empty-sub' });
+      assert.strictEqual(lab.thumb(emptySub.id), null);
+      const res = await lab.analyzeAll([ingestedSubId, emptySub.id, targetSubId]);
+      assert.strictEqual(res.ok, true);
+      assert.deepStrictEqual(res.analysed, [ingestedSubId, targetSubId]);
+      assert.strictEqual(res.failed.length, 1);
+      assert.strictEqual(res.failed[0].id, emptySub.id);
+      assert.ok(typeof res.failed[0].error === 'string' && res.failed[0].error.length > 0);
+    });
+  } else if (!hasAnalyzer) {
+    console.log('SKIP setTarget/analyzeAll() tests: no bundled clip-tool and no Oracle workspace at ' + oracle);
   }
 
   await check('profiles save/apply/delete roundtrip', () => {
@@ -204,6 +229,32 @@ function check(name, fn) {
     assert.ok(typeof bad.python.error === 'string' && bad.python.error.length > 0);
     const restored = lab.setConfig({ pythonPath: origPath });
     assert.strictEqual(restored.python.path, origPath);
+  });
+
+  await check('meta().tool reports bundled vs fallback analyzer and honors resourcesPath', () => {
+    const binName = process.platform === 'win32' ? 'clip-tool.exe' : 'clip-tool';
+    const devExe = path.join(__dirname, '..', 'vendor', 'clip-tool', binName);
+    const expectBundled = fs.existsSync(devExe) && fs.statSync(devExe).size > 0;
+    const m = lab.meta();
+    assert.ok(m.tool && typeof m.tool === 'object');
+    assert.strictEqual(typeof m.tool.bundled, 'boolean');
+    assert.strictEqual(typeof m.tool.path, 'string');
+    assert.strictEqual(typeof m.tool.ok, 'boolean');
+    assert.strictEqual(m.tool.bundled, expectBundled);
+    if (expectBundled) {
+      assert.strictEqual(m.tool.ok, true);
+      assert.strictEqual(path.resolve(m.tool.path), path.resolve(devExe));
+    }
+
+    const fakeRes = path.join(tmp, 'packaged-resources');
+    const fakeTool = path.join(fakeRes, 'tools', binName);
+    fs.mkdirSync(path.dirname(fakeTool), { recursive: true });
+    fs.writeFileSync(fakeTool, 'stub');
+    const pkgLab = new ClipLab(path.join(tmp, 'pkg-data'), { ffmpegPath: ff, resourcesPath: fakeRes });
+    const pm = pkgLab.meta();
+    assert.strictEqual(pm.tool.bundled, true);
+    assert.strictEqual(pm.tool.ok, true);
+    assert.strictEqual(path.resolve(pm.tool.path), path.resolve(fakeTool));
   });
 
   fs.rmSync(tmp, { recursive: true, force: true });

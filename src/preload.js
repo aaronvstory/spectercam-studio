@@ -89,6 +89,8 @@ contextBridge.exposeInMainWorld('studio', {
   clipLabApplyProfile: (id, name) => ipcRenderer.invoke('studio:clipLabApplyProfile', { id, name }),
   clipLabDeleteProfile: (name) => ipcRenderer.invoke('studio:clipLabDeleteProfile', { name }),
   clipLabAnalyze: (id) => ipcRenderer.invoke('studio:clipLabAnalyze', { id }),
+  clipLabAnalyzeAll: (ids) => ipcRenderer.invoke('studio:clipLabAnalyzeAll', { ids }),
+  clipLabThumb: (id) => ipcRenderer.invoke('studio:clipLabThumb', { id }),
   clipLabTrajectory: (id) => ipcRenderer.invoke('studio:clipLabTrajectory', { id }),
   clipLabCompare: (ids, strata) => ipcRenderer.invoke('studio:clipLabCompare', { ids, strata }),
   clipLabExport: (ids) => ipcRenderer.invoke('studio:clipLabExport', { ids }),

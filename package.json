@@ -45,6 +45,12 @@
       "node_modules/ffmpeg-static/**",
       "assets/fixtures/**"
     ],
+    "extraResources": [
+      {
+        "from": "vendor/clip-tool",
+        "to": "tools"
+      }
+    ],
     "mac": {
       "icon": "assets/icon.png",
       "category": "public.app-category.developer-tools",

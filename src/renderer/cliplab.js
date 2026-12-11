@@ -17,9 +17,13 @@
     current: null,
     meta: null,
     tab: 'library',
+    libraryView: 'gallery',
     busy: false,
   };
   let compareSeq = 0;
+  let thumbGen = 0;
+  const thumbCache = new Map();
+  const THUMB_CONCURRENCY = 8;
 
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const num = (v, d = 2) => (typeof v === 'number' && isFinite(v) ? v.toFixed(d) : '');
@@ -91,10 +95,154 @@
     }).join(' ');
   }
 
-  function renderLibrary() {
-    const q = ($('cl_search').value || '').toLowerCase();
-    const rows = S.rows.filter((r) => !q || [r.id, r.provider, r.session, r.notes, (r.device || {}).phone_model]
+  function primaryFile(row) {
+    const files = (row && row.files) || [];
+    const delivered = files.filter((f) => f.role === 'delivered');
+    if (row && row.analysis_file) {
+      const picked = delivered.find((f) => f.name === row.analysis_file);
+      if (picked) return picked;
+    }
+    return delivered[0] || files[0] || null;
+  }
+
+  function thumbSig(row) {
+    const pf = primaryFile(row);
+    return pf ? `${pf.sha256 || ''}|${pf.name || ''}` : '';
+  }
+
+  function filteredRows() {
+    const q = (($('cl_search') && $('cl_search').value) || '').toLowerCase();
+    return S.rows.filter((r) => !q || [r.id, r.provider, r.session, r.notes, (r.device || {}).phone_model]
       .filter(Boolean).join(' ').toLowerCase().includes(q));
+  }
+
+  function gateSummary(row) {
+    const m = row.gate || {};
+    if (!row.has_features) {
+      return {
+        text: '—/3',
+        cls: '',
+        title: 'not analysed · ' + GATES.map((g) => `${g.label} (${g.op} ${g.thr})`).join(' · '),
+      };
+    }
+    let passed = 0;
+    let scored = 0;
+    const parts = GATES.map((g) => {
+      const v = m[g.key];
+      if (typeof v !== 'number' || !isFinite(v)) return `${g.label}: —`;
+      scored += 1;
+      const ok = v >= g.thr;
+      if (ok) passed += 1;
+      return `${g.label}: ${num(v, 2)} (${ok ? 'ok' : 'flag'}, ${g.op} ${g.thr})`;
+    });
+    const cls = scored === GATES.length ? (passed === GATES.length ? 'ok' : 'flag') : '';
+    return {
+      text: `${passed}/${GATES.length}`,
+      cls,
+      title: parts.join(' · '),
+    };
+  }
+
+  function syncSelectionUI(id) {
+    const checked = S.selected.has(id);
+    const tbody = $('cl_tbody');
+    if (tbody) {
+      tbody.querySelectorAll('input[data-sel]').forEach((el) => {
+        if (el.dataset.sel === id) el.checked = checked;
+      });
+    }
+    const gallery = $('cl_gallery');
+    if (gallery) {
+      gallery.querySelectorAll('input[data-sel]').forEach((el) => {
+        if (el.dataset.sel === id) {
+          el.checked = checked;
+          const card = el.closest('.cl-card');
+          if (card) card.classList.toggle('checked', checked);
+        }
+      });
+    }
+    const cmp = $('cl_cmp_count');
+    if (cmp) cmp.textContent = `${S.selected.size} selected`;
+  }
+
+  function setSelected(id, checked) {
+    if (checked) S.selected.add(id);
+    else S.selected.delete(id);
+    syncSelectionUI(id);
+  }
+
+  function applyThumb(card, dataUrl, fileName) {
+    const box = card && card.querySelector('.cl-card-thumb-media');
+    if (!box) return;
+    if (dataUrl) {
+      box.innerHTML = `<img class="cl-card-img" src="${esc(dataUrl)}" alt="${esc(fileName)}">`;
+    } else {
+      box.innerHTML = `<div class="cl-card-placeholder"><span class="mono">${esc(fileName)}</span></div>`;
+    }
+  }
+
+  function loadGalleryThumbs(rows) {
+    const gallery = $('cl_gallery');
+    if (!gallery || gallery.hidden || !api.clipLabThumb) return;
+    const gen = ++thumbGen;
+    const cardById = new Map();
+    gallery.querySelectorAll('.cl-card[data-id]').forEach((el) => {
+      cardById.set(el.dataset.id, el);
+    });
+    const queue = [];
+    for (const r of rows) {
+      const sig = thumbSig(r);
+      const pf = primaryFile(r);
+      const fileName = (pf && (pf.name || pf.orig_name)) || r.id;
+      const cached = thumbCache.get(r.id);
+      if (cached && cached.sig === sig) continue;
+      if (!pf) {
+        thumbCache.set(r.id, { sig, dataUrl: null });
+        continue;
+      }
+      queue.push({ id: r.id, sig, fileName });
+    }
+    if (!queue.length) return;
+    let nextIdx = 0;
+    const workers = Math.min(THUMB_CONCURRENCY, queue.length);
+    const runWorker = async () => {
+      while (gen === thumbGen) {
+        const i = nextIdx++;
+        if (i >= queue.length) return;
+        const item = queue[i];
+        let dataUrl = null;
+        try {
+          const res = await api.clipLabThumb(item.id);
+          if (res && res.ok !== false && typeof res.dataUrl === 'string' && res.dataUrl) {
+            dataUrl = res.dataUrl;
+          }
+        } catch (_) {}
+        thumbCache.set(item.id, { sig: item.sig, dataUrl });
+        if (gen !== thumbGen) return;
+        applyThumb(cardById.get(item.id), dataUrl, item.fileName);
+      }
+    };
+    for (let w = 0; w < workers; w++) runWorker();
+  }
+
+  function setLibraryView(mode) {
+    S.libraryView = mode === 'table' ? 'table' : 'gallery';
+    const isGallery = S.libraryView === 'gallery';
+    const gallery = $('cl_gallery');
+    const tablePanel = $('cl_table_panel');
+    const toggle = $('cl_view_toggle');
+    if (gallery) gallery.hidden = !isGallery;
+    if (tablePanel) tablePanel.hidden = isGallery;
+    if (toggle) {
+      toggle.textContent = isGallery ? 'Table' : 'Gallery';
+      toggle.dataset.mode = S.libraryView;
+      toggle.title = isGallery ? 'Switch to Table view' : 'Switch to Gallery view';
+    }
+    if (isGallery) loadGalleryThumbs(filteredRows());
+  }
+
+  function renderLibrary() {
+    const rows = filteredRows();
     $('cl_count').textContent = `${rows.length} of ${S.rows.length}`;
     const counts = [$('nav_clip_count'), $('mnav_clip_count')];
     counts.forEach((c) => { if (c) c.textContent = String(S.rows.length); });
@@ -113,6 +261,51 @@
         <td>${esc(notes)}</td>
       </tr>`;
     }).join('');
+    const gallery = $('cl_gallery');
+    if (gallery) {
+      if (!rows.length) {
+        gallery.innerHTML = '<div class="cl-gallery-empty">No matching submissions.</div>';
+      } else {
+        gallery.innerHTML = rows.map((r) => {
+          const pf = primaryFile(r);
+          const fileName = (pf && (pf.name || pf.orig_name)) || r.id;
+          const sig = thumbSig(r);
+          const cached = thumbCache.get(r.id);
+          const thumbHtml = (cached && cached.sig === sig && cached.dataUrl)
+            ? `<img class="cl-card-img" src="${esc(cached.dataUrl)}" alt="${esc(fileName)}">`
+            : `<div class="cl-card-placeholder"><span class="mono">${esc(fileName)}</span></div>`;
+          const durStr = pf && typeof pf.dur_s === 'number' && isFinite(pf.dur_s) && pf.dur_s > 0
+            ? `${num(pf.dur_s, 1)}s`
+            : '—';
+          const gate = gateSummary(r);
+          const verdict = r.verdict || 'unknown';
+          const checked = S.selected.has(r.id);
+          const cls = ['cl-card', S.current === r.id ? 'sel' : '', checked ? 'checked' : ''].filter(Boolean).join(' ');
+          return `<div class="${cls}" data-id="${esc(r.id)}">
+            <div class="cl-card-thumb">
+              <label class="cl-card-chk" title="Select for Compare">
+                <input type="checkbox" data-sel="${esc(r.id)}" ${checked ? 'checked' : ''}>
+              </label>
+              <div class="cl-card-thumb-media">${thumbHtml}</div>
+            </div>
+            <div class="cl-card-body">
+              <div class="cl-card-top">
+                <span class="cl-card-id mono" title="${esc(r.id)}">${esc(r.id)}${r.broken ? ' <span class="cl-chip flag">broken</span>' : ''}</span>
+                <span class="cl-verdict ${esc(verdict)}">${esc(verdict)}</span>
+              </div>
+              <div class="cl-card-meta">
+                <span class="cl-card-prov">${esc(r.provider || '')}</span>
+                <span class="cl-card-right">
+                  <span class="num">${esc(durStr)}</span>
+                  <span class="cl-chip ${esc(gate.cls)}" title="${esc(gate.title)}">${esc(gate.text)}</span>
+                </span>
+              </div>
+            </div>
+          </div>`;
+        }).join('');
+        if (!gallery.hidden) queueMicrotask(() => loadGalleryThumbs(rows));
+      }
+    }
   }
 
   function fillForm(row) {
@@ -173,10 +366,17 @@
     const r = await api.clipLabList();
     if (!r || r.rows === undefined) throw new Error((r && r.error) || 'Could not read submissions.');
     S.rows = r.rows;
+    const validIds = new Set(S.rows.map((x) => x.id));
+    for (const id of [...S.selected]) {
+      if (!validIds.has(id)) S.selected.delete(id);
+    }
+    const cmp = $('cl_cmp_count');
+    if (cmp) cmp.textContent = `${S.selected.size} selected`;
     if (r.meta) {
-      S.meta = (r.meta.python === undefined && S.meta && S.meta.python)
-        ? { ...r.meta, python: S.meta.python }
-        : r.meta;
+      const merged = { ...r.meta };
+      if (merged.python === undefined && S.meta && S.meta.python) merged.python = S.meta.python;
+      if (merged.tool === undefined && S.meta && S.meta.tool) merged.tool = S.meta.tool;
+      S.meta = merged;
     }
     renderConfig();
     if (keepCurrent && S.current) {
@@ -191,11 +391,17 @@
     if (meta.config) {
       $('cl_oracle').value = meta.config.oracleDir || '';
       $('cl_python').value = meta.config.pythonPath || '';
+      const t = meta.tool;
       const o = meta.oracle || {};
-      const ok = o.features && o.compare;
-      $('cl_oracle_state').textContent = ok
-        ? 'Oracle tools found: clip_features.py, clip_compare.py'
-        : 'Oracle tools missing. Point at the folder that contains tools/clip_features.py.';
+      const oracleOk = !!(o.features && o.compare);
+      const ok = !!(t && t.ok) || oracleOk;
+      if (t && t.ok && t.bundled) {
+        $('cl_oracle_state').textContent = `Bundled analyser ready: ${t.path || 'clip-tool'}`;
+      } else if (oracleOk || (t && t.ok)) {
+        $('cl_oracle_state').textContent = 'Oracle tools found: clip_features.py, clip_compare.py';
+      } else {
+        $('cl_oracle_state').textContent = 'Oracle tools missing. Point at the folder that contains tools/clip_features.py.';
+      }
       $('cl_oracle_state').dataset.kind = ok ? 'ok' : 'warn';
     }
     const pyEl = $('cl_python_state');
@@ -243,6 +449,10 @@
     const row = S.rows.find((x) => x.id === id);
     if (!row) return;
     fillForm(row);
+    const tbody = $('cl_tbody');
+    if (tbody) tbody.querySelectorAll('tr[data-id]').forEach((el) => el.classList.toggle('sel', el.dataset.id === id));
+    const gallery = $('cl_gallery');
+    if (gallery) gallery.querySelectorAll('.cl-card[data-id]').forEach((el) => el.classList.toggle('sel', el.dataset.id === id));
     setTab('submission');
   }
 
@@ -288,24 +498,101 @@
     });
   }
 
+  async function runAnalyzeAll() {
+    if (!api.clipLabAnalyzeAll) {
+      setState('Batch analysis is unavailable.', 'error');
+      return;
+    }
+    const ids = S.selected.size
+      ? S.rows.filter((r) => S.selected.has(r.id)).map((r) => r.id)
+      : filteredRows().map((r) => r.id);
+    if (!ids.length) {
+      setState('No submissions to analyse.', 'warn');
+      return;
+    }
+    const btn = $('cl_analyze_all');
+    await withBusy(`Analysing 0/${ids.length}`, async () => {
+      if (btn) btn.disabled = true;
+      try {
+        const analysed = [];
+        const failed = [];
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
+          setState(`Analysing ${i}/${ids.length}…`, 'busy');
+          try {
+            const r = await api.clipLabAnalyzeAll([id]);
+            if (!r || r.ok === false) {
+              failed.push({ id, error: (r && r.error) || 'Analysis failed.' });
+            } else {
+              if (Array.isArray(r.analysed)) analysed.push(...r.analysed);
+              if (Array.isArray(r.failed)) failed.push(...r.failed);
+            }
+          } catch (e) {
+            failed.push({ id, error: (e && e.message) || String(e) });
+          }
+          setState(`Analysing ${i + 1}/${ids.length}…`, 'busy');
+        }
+        await refresh(true);
+        if (failed.length) {
+          const first = failed[0];
+          const detail = (first && (first.error || first.id)) || 'error';
+          setState(`Analysed ${analysed.length}/${ids.length} (${failed.length} failed: ${detail})`, analysed.length ? 'warn' : 'error');
+        } else {
+          setState(`Analysed ${analysed.length}/${ids.length}.`, 'ok');
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
+
+  async function afterIngest(id, role, r) {
+    thumbCache.delete(id);
+    const added = (r && Array.isArray(r.added)) ? r.added.length : 0;
+    await refresh(true);
+    if (role === 'delivered' && added > 0 && id && api.clipLabAnalyzeAll) {
+      setState('Analysing…', 'busy');
+      const ar = await api.clipLabAnalyzeAll([id]);
+      await refresh(true);
+      if (!ar || ar.ok === false) {
+        setState((ar && ar.error) || 'Auto-analysis failed.', 'error');
+        return;
+      }
+      const failed = Array.isArray(ar.failed) ? ar.failed : [];
+      if (failed.length) {
+        const msg = failed.map((f) => (f && f.error) || (f && f.id) || String(f)).join('; ');
+        setState(`Added ${added} file(s); analysis failed: ${msg}`, 'error');
+        return;
+      }
+      setState(`Added ${added} file(s) and analysed.`, 'ok');
+      return;
+    }
+    setState(`Added ${added} file(s).`, 'ok');
+  }
+
   async function addFiles(role, paths) {
     if (!S.current) return;
     if (!paths || !paths.length) return;
+    const id = S.current;
     await withBusy('Hashing and probing', async () => {
-      const r = await api.clipLabIngestPaths(S.current, role, paths);
+      const r = await api.clipLabIngestPaths(id, role, paths);
       if (!r || r.ok === false) throw new Error((r && r.error) || 'Ingest failed.');
-      await refresh(true);
-      setState(`Added ${r.added.length} file(s).`, 'ok');
+      await afterIngest(id, role, r);
     });
   }
 
   function wireDrop(zone, role) {
     zone.addEventListener('click', async () => {
-      if (!S.current) return;
-      const r = await api.clipLabPickFiles(S.current, role);
-      if (!r || r.ok === false) return;
-      await refresh(true);
-      setState(`Added ${r.added.length} file(s).`, 'ok');
+      if (!S.current || S.busy) return;
+      const id = S.current;
+      const r = await api.clipLabPickFiles(id, role);
+      if (!r || r.ok === false) {
+        if (r && r.error) setState(r.error, 'error');
+        return;
+      }
+      await withBusy('Updating submission', async () => {
+        await afterIngest(id, role, r);
+      });
     });
     zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
     zone.addEventListener('dragleave', () => zone.classList.remove('over'));
@@ -458,18 +745,38 @@
       b.onclick = () => setTab(b.dataset.cltab);
     });
     $('cl_search').oninput = renderLibrary;
-    $('cl_refresh').onclick = () => refresh(true).catch((e) => setState(e.message, 'error'));
-    $('cl_tbody').addEventListener('click', async (e) => {
+    const viewToggle = $('cl_view_toggle');
+    if (viewToggle) {
+      viewToggle.onclick = () => setLibraryView(S.libraryView === 'gallery' ? 'table' : 'gallery');
+    }
+    const analyzeAllBtn = $('cl_analyze_all');
+    if (analyzeAllBtn) analyzeAllBtn.onclick = runAnalyzeAll;
+    $('cl_refresh').onclick = () => {
+      thumbCache.clear();
+      refresh(true).catch((e) => setState(e.message, 'error'));
+    };
+    $('cl_tbody').addEventListener('change', (e) => {
       const cb = e.target.closest('input[data-sel]');
-      if (cb) {
-        const id = cb.dataset.sel;
-        if (cb.checked) S.selected.add(id); else S.selected.delete(id);
-        $('cl_cmp_count').textContent = `${S.selected.size} selected`;
-        return;
-      }
+      if (cb) setSelected(cb.dataset.sel, cb.checked);
+    });
+    $('cl_tbody').addEventListener('click', (e) => {
+      if (e.target.closest('input[data-sel]')) return;
       const tr = e.target.closest('tr[data-id]');
       if (tr) openRow(tr.dataset.id);
     });
+    const galleryEl = $('cl_gallery');
+    if (galleryEl) {
+      galleryEl.addEventListener('change', (e) => {
+        const cb = e.target.closest('input[data-sel]');
+        if (cb) setSelected(cb.dataset.sel, cb.checked);
+      });
+      galleryEl.addEventListener('click', (e) => {
+        if (e.target.closest('.cl-card-chk, input[data-sel]')) return;
+        const card = e.target.closest('.cl-card[data-id]');
+        if (card) openRow(card.dataset.id);
+      });
+    }
+    setLibraryView(S.libraryView);
     $('cl_new').onclick = async () => {
       const last = S.rows[0] || {};
       const r = await api.clipLabCreate({
@@ -589,7 +896,10 @@
     $('cl_delete').onclick = async () => {
       if (!S.current) return;
       if (!confirm(`Delete ${S.current}? The folder and its files go.`)) return;
-      await api.clipLabDelete(S.current);
+      const deleted = S.current;
+      await api.clipLabDelete(deleted);
+      S.selected.delete(deleted);
+      thumbCache.delete(deleted);
       S.current = null;
       fillForm(null);
       setTab('library');
