@@ -17,6 +17,7 @@ const { FixtureManager } = require('./fixtures');
 const calMod = require('./calibration');
 const studyMod = require('./study');
 const levelsMod = require('./levels');
+const { ClipLab } = require('./cliplab');
 
 const LABEL_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const BG = '#151619';
@@ -40,6 +41,7 @@ let fixtureMgr = null;
 let studyStore = null;
 let calStore = null;
 let settingsPath = null;
+let clipLab = null;
 let caDir = null;
 let proxy = null;
 let tester = null;
@@ -752,6 +754,7 @@ app.whenReady().then(async () => {
   fixtureMgr = new FixtureManager({ userDataDir: userData });
   studyStore = new studyMod.StudyStore(userData);
   calStore = new calMod.CalibrationStore(userData);
+  clipLab = new ClipLab(userData, { ffmpegPath: bench.getFfmpegPath() });
   // Pre-warm fixture metrics in the background so Pass vs Fail + Clip Gate are instant
   fixtureMgr.getReferences(loadSettings()).catch(() => {});
 
@@ -1090,6 +1093,82 @@ app.whenReady().then(async () => {
     }
   });
 
+  function clipLabHandler(name, fn) {
+    ipcMain.handle(name, async (_evt, arg) => {
+      try {
+        return await fn(arg || {});
+      } catch (e) {
+        return { ok: false, error: e.message || 'Clip Lab error.' };
+      }
+    });
+  }
+
+  clipLabHandler('studio:clipLabList', async () => clipLab.list());
+  clipLabHandler('studio:clipLabMeta', async () => clipLab.meta());
+  clipLabHandler('studio:clipLabConfig', async (patch) => clipLab.setConfig(patch));
+  clipLabHandler('studio:clipLabCreate', async (opts) => clipLab.create(opts));
+  clipLabHandler('studio:clipLabClone', async ({ id }) => clipLab.clone(id));
+  clipLabHandler('studio:clipLabUpdate', async ({ id, patch }) => clipLab.update(id, patch || {}));
+  clipLabHandler('studio:clipLabDelete', async ({ id }) => clipLab.remove(id));
+  clipLabHandler('studio:clipLabIngestPaths', async ({ id, role, paths }) => clipLab.ingestPaths(id, role, paths || []));
+  clipLabHandler('studio:clipLabAnalyze', async ({ id }) => clipLab.analyze(id));
+  clipLabHandler('studio:clipLabCompare', async ({ ids, strata }) => clipLab.compare(ids || [], strata || ''));
+  clipLabHandler('studio:clipLabCorpus', async () => clipLab.importCorpus());
+  clipLabHandler('studio:clipLabOpenFolder', async ({ id }) => {
+    const rc = await shell.openPath(clipLab.openDir(id || null));
+    return rc ? { ok: false, error: rc } : { ok: true };
+  });
+  clipLabHandler('studio:clipLabPickFiles', async ({ id, role }) => {
+    const r = await dialog.showOpenDialog(mainWin, {
+      title: `Add ${role === 'source' ? 'source' : 'delivered'} file`,
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Media', extensions: ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'jpg', 'jpeg', 'png', 'webp'] }],
+    });
+    if (r.canceled) return { ok: false, canceled: true };
+    return clipLab.ingestPaths(id, role, r.filePaths);
+  });
+  clipLabHandler('studio:clipLabExport', async ({ ids }) => {
+    const cfg = clipLab.config();
+    const stamp = new Date().toISOString().slice(0, 10);
+    const r = await dialog.showSaveDialog(mainWin, {
+      title: 'Export Clip Lab',
+      defaultPath: path.join(cfg.lastExportDir || app.getPath('documents'), `clip_lab_export_${stamp}.zip`),
+      filters: [{ name: 'Zip', extensions: ['zip'] }],
+    });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    const buf = clipLab.exportZip(ids || null);
+    fs.writeFileSync(r.filePath, buf);
+    clipLab.setConfig({ lastExportDir: path.dirname(r.filePath) });
+    return { ok: true, path: r.filePath, bytes: buf.length };
+  });
+  clipLabHandler('studio:clipLabTrajectory', async ({ id }) => {
+    const p = path.join(clipLab.openDir(id), 'analysis', 'trajectory.json');
+    if (!fs.existsSync(p)) return { ok: true, trajectory: null };
+    return { ok: true, trajectory: JSON.parse(fs.readFileSync(p, 'utf8')) };
+  });
+  clipLabHandler('studio:clipLabExportCsv', async ({ ids }) => {
+    const cfg = clipLab.config();
+    const stamp = new Date().toISOString().slice(0, 10);
+    const r = await dialog.showSaveDialog(mainWin, {
+      title: 'Export Clip Lab CSV',
+      defaultPath: path.join(cfg.lastExportDir || app.getPath('documents'), `clip_lab_${stamp}.csv`),
+      filters: [{ name: 'CSV', extensions: ['csv'] }],
+    });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    const buf = clipLab.exportCsv(ids || null);
+    fs.writeFileSync(r.filePath, buf);
+    clipLab.setConfig({ lastExportDir: path.dirname(r.filePath) });
+    return { ok: true, path: r.filePath, bytes: buf.length };
+  });
+  clipLabHandler('studio:clipLabImport', async () => {
+    const r = await dialog.showOpenDialog(mainWin, {
+      title: 'Import Clip Lab export',
+      properties: ['openFile'],
+      filters: [{ name: 'Zip', extensions: ['zip'] }],
+    });
+    if (r.canceled || !r.filePaths.length) return { ok: false, canceled: true };
+    return clipLab.importZip(fs.readFileSync(r.filePaths[0]));
+  });
   ipcMain.handle('studio:listRuns', () => {
     const rows = store.listRows().map((r) => ({
       ...r,

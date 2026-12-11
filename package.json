@@ -7,7 +7,7 @@
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node test/bench.test.js && node test/proxy_wss.test.js && node test/pdf_parser.test.js && node test/v13_features.test.js && node test/v14_features.test.js && node test/v15_features.test.js && node test/v16_features.test.js && node test/v18_levels.test.js",
+    "test": "node test/bench.test.js && node test/proxy_wss.test.js && node test/pdf_parser.test.js && node test/v13_features.test.js && node test/v14_features.test.js && node test/v15_features.test.js && node test/v16_features.test.js && node test/v18_levels.test.js && node test/cliplab.test.js",
     "build:mac": "electron-builder --mac --publish never",
     "build:win": "electron-builder --win --publish never"
   },

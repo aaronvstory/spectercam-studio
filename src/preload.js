@@ -73,6 +73,25 @@ contextBridge.exposeInMainWorld('studio', {
   importQuickAnalyze: (filePath) => ipcRenderer.invoke('studio:importQuickAnalyze', { filePath }),
   pathForFile: (file) => (webUtils && webUtils.getPathForFile ? webUtils.getPathForFile(file) : file.path),
 
+  // Clip Lab — submissions + corpus analysis
+  clipLabList: () => ipcRenderer.invoke('studio:clipLabList'),
+  clipLabMeta: () => ipcRenderer.invoke('studio:clipLabMeta'),
+  clipLabConfig: (patch) => ipcRenderer.invoke('studio:clipLabConfig', patch),
+  clipLabCreate: (opts) => ipcRenderer.invoke('studio:clipLabCreate', opts),
+  clipLabClone: (id) => ipcRenderer.invoke('studio:clipLabClone', { id }),
+  clipLabUpdate: (id, patch) => ipcRenderer.invoke('studio:clipLabUpdate', { id, patch }),
+  clipLabDelete: (id) => ipcRenderer.invoke('studio:clipLabDelete', { id }),
+  clipLabPickFiles: (id, role) => ipcRenderer.invoke('studio:clipLabPickFiles', { id, role }),
+  clipLabIngestPaths: (id, role, paths) => ipcRenderer.invoke('studio:clipLabIngestPaths', { id, role, paths }),
+  clipLabAnalyze: (id) => ipcRenderer.invoke('studio:clipLabAnalyze', { id }),
+  clipLabTrajectory: (id) => ipcRenderer.invoke('studio:clipLabTrajectory', { id }),
+  clipLabCompare: (ids, strata) => ipcRenderer.invoke('studio:clipLabCompare', { ids, strata }),
+  clipLabExport: (ids) => ipcRenderer.invoke('studio:clipLabExport', { ids }),
+  clipLabExportCsv: (ids) => ipcRenderer.invoke('studio:clipLabExportCsv', { ids }),
+  clipLabImport: () => ipcRenderer.invoke('studio:clipLabImport'),
+  clipLabCorpus: () => ipcRenderer.invoke('studio:clipLabCorpus'),
+  clipLabOpenFolder: (id) => ipcRenderer.invoke('studio:clipLabOpenFolder', { id }),
+
   // Auto-updater
   checkUpdate: () => ipcRenderer.invoke('studio:checkUpdate'),
   downloadUpdate: () => ipcRenderer.invoke('studio:downloadUpdate'),

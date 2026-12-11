@@ -348,7 +348,8 @@
   }
 
   function switchModernView(mview, labTab = null, { autoLoad = true } = {}) {
-    const target = ['capture', 'sessions', 'lab'].includes(mview) ? mview : 'capture';
+    const target = ['capture', 'sessions', 'lab', 'clips'].includes(mview) ? mview : 'capture';
+    const viewId = target === 'clips' ? 'cliplab' : target;
     S.modernView = target;
     document.querySelectorAll('#nav_modern .nav-item').forEach((b) => {
       b.classList.toggle('on', b.dataset.mview === target);
@@ -361,7 +362,7 @@
     if (canvas) {
       [...canvas.children].forEach((el) => {
         if (el.classList && el.classList.contains('view')) {
-          el.classList.toggle('on', el.id === `view_${target}`);
+          el.classList.toggle('on', el.id === `view_${viewId}`);
         }
       });
       canvas.scrollTop = 0;
@@ -387,6 +388,8 @@
       }
     } else if (target === 'lab') {
       switchLabTab(labTab || S.labTab || 'study');
+    } else if (target === 'clips') {
+      S.view = 'cliplab';
     }
     renderStatusStrip();
   }
@@ -408,6 +411,7 @@
     const vStudy = $('view_study');
     const vTester = $('view_tester');
     const vAnalyze = $('view_analyze');
+    const vCliplab = $('view_cliplab');
     const qrPanel = $('qr_setup_panel');
     const harDeep = $('har_deep_inner');
 
@@ -430,6 +434,7 @@
       else if (S.view === 'study') switchModernView('lab', S.labTab === 'calibration' ? 'calibration' : 'study');
       else if (S.view === 'analyze' || S.view === 'runs') switchModernView('sessions');
       else if (S.view === 'tester') { switchModernView('capture'); openPopTester(); }
+      else if (S.view === 'cliplab') switchModernView('clips');
       else switchModernView('capture');
     } else {
       if (qrPanel && $('capture_qr_host')) $('capture_qr_host').appendChild(qrPanel);
@@ -440,6 +445,7 @@
         if (vStudy) canvas.insertBefore(vStudy, vRuns);
         if (vTester) canvas.insertBefore(vTester, vRuns);
         if (vAnalyze) canvas.insertBefore(vAnalyze, vRuns);
+        if (vCliplab) canvas.insertBefore(vCliplab, vRuns);
       }
       ['drawer_clip_gate', 'drawer_manual_files', 'drawer_device_log', 'session_details_exp'].forEach((id) => {
         const el = $(id);
@@ -447,7 +453,9 @@
       });
       const classicTarget = S.modernView === 'sessions'
         ? 'analyze'
-        : (S.modernView === 'lab' ? (S.labTab === 'passfail' ? 'passfail' : 'study') : 'capture');
+        : S.modernView === 'clips'
+          ? 'cliplab'
+          : (S.modernView === 'lab' ? (S.labTab === 'passfail' ? 'passfail' : 'study') : 'capture');
       switchView(classicTarget);
     }
 
@@ -468,6 +476,7 @@
       if (name === 'study') return switchModernView('lab', 'study', { autoLoad });
       if (name === 'passfail') return switchModernView('lab', 'passfail', { autoLoad });
       if (name === 'calibration') return switchModernView('lab', 'calibration', { autoLoad });
+      if (name === 'cliplab') return switchModernView('clips', null, { autoLoad });
       if (name === 'tester') { openPopTester(); return; }
     }
 
